@@ -113,11 +113,11 @@ class CaptureSession:
             padding = 10
             x1 = max(0, x - padding)
             y1 = max(0, y - padding)
-            x2 = min(frame.shape[1], x + w + padding)
-            y2 = min(frame.shape[0], y + h + padding)
+            x2 = min(base_frame.shape[1], x + w + padding)
+            y2 = min(base_frame.shape[0], y + h + padding)
             
             # Crop the object region
-            cropped = frame[y1:y2, x1:x2]
+            cropped = base_frame[y1:y2, x1:x2]
             
             if cropped.size == 0:
                 if self.verbose:
@@ -125,8 +125,7 @@ class CaptureSession:
                 continue
             
             # Save as JPG
-            timestamp = int(time.time() * 1000)
-            filename = f"object_{obj_id}_{timestamp}.jpg"
+            filename = f"object_{obj_id:03d}.jpg"
             filepath = os.path.join(CAPTURES_DIR, filename)
             
             cv2.imwrite(filepath, cropped)
@@ -437,7 +436,7 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
                     mqtt_client.publish_results(averaged_results)
                     
                     # Save cropped images for each captured object
-                    saved_images = session.save_cropped_images(original_frame)
+                    saved_images = session.save_cropped_images(cv2.cvtColor(np.array(base_image.convert("RGBA")), cv2.COLOR_RGBA2BGRA))
                     if saved_images and verbose:
                         print(f"[INFERENCE] Saved {len(saved_images)} cropped object images to {CAPTURES_DIR}/")
                     
