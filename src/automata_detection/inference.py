@@ -13,6 +13,7 @@ from .camera import DEFAULT_CAMERA_CONFIG, ImageCropper
 from .model import extract_object, load_model
 from .mqtt import MQTTClient
 from .pose import find_min_segment, pixel2pose
+from .tracking import ObjectTracker
 
 
 CAPTURES_DIR = "captures"
@@ -33,26 +34,50 @@ class CaptureSession:
         self.num_frames = num_frames
         self.verbose = verbose
         self.frames_collected = 0
-        self.accumulated_poses: Dict[int, List[Dict[str, float]]] = {}
+        self.accumulated_poses: Dict[int, List[Dict[str, float | int]]] = {}
         # Store frame data for each object to save cropped images later
         # obj_id -> List of (frame, contour, segment_p1, segment_p2, cx, cy)
         self.object_frame_data: Dict[int, List[Tuple[np.ndarray, np.ndarray, Tuple[int, int], Tuple[int, int], int, int]]] = {}
+        self.clear_captures()  # Clear previous captures on initialization
         
-    def add_frame_results(self, results: List[Dict[str, float]], 
-                          frame: np.ndarray, 
-                          contours_data: List[Tuple[np.ndarray, Tuple[int, int], Tuple[int, int], int, int]]) -> bool:
+    def add_frame_results(self, results: List[Dict[str, float | int]],
+                          frame: np.ndarray,
+                          contours_data: List[Tuple[np.ndarray, Tuple[int, int], Tuple[int, int], int, int]],
+                          object_ids: List[int]) -> bool:
         """Add results from one frame. Returns True if capture is complete."""
         self.frames_collected += 1
-        
-        for pose, contour_data in zip(results, contours_data):
-            obj_id = pose.get("object_number", 0)
+
+        for pose in results:
+            detection_index = int(pose["object_number"])
+            contour_data = contours_data[detection_index]
+            obj_id = object_ids[detection_index]
             # If target_object_id is specified, only collect for that object
             if self.target_object_id is not None and obj_id != self.target_object_id:
                 continue
                 
             if obj_id not in self.accumulated_poses:
                 self.accumulated_poses[obj_id] = []
-            self.accumulated_poses[obj_id].append(pose)
+            tracked_pose = dict(pose)
+            tracked_pose["object_number"] = obj_id
+            previous_pose = self.accumulated_poses[obj_id][-1] if self.accumulated_poses[obj_id] else None
+            if previous_pose is not None:
+                direct_distance = sum(
+                    (float(tracked_pose[f"{axis}_1"]) - float(previous_pose[f"{axis}_1"])) ** 2
+                    + (float(tracked_pose[f"{axis}_2"]) - float(previous_pose[f"{axis}_2"])) ** 2
+                    for axis in ("x", "y", "z")
+                )
+                swapped_distance = sum(
+                    (float(tracked_pose[f"{axis}_2"]) - float(previous_pose[f"{axis}_1"])) ** 2
+                    + (float(tracked_pose[f"{axis}_1"]) - float(previous_pose[f"{axis}_2"])) ** 2
+                    for axis in ("x", "y", "z")
+                )
+                if swapped_distance < direct_distance:
+                    for axis in ("x", "y", "z"):
+                        tracked_pose[f"{axis}_1"], tracked_pose[f"{axis}_2"] = (
+                            tracked_pose[f"{axis}_2"],
+                            tracked_pose[f"{axis}_1"],
+                        )
+            self.accumulated_poses[obj_id].append(tracked_pose)
             
             # Store frame data for cropping later
             if obj_id not in self.object_frame_data:
@@ -65,15 +90,16 @@ class CaptureSession:
         
         return self.frames_collected >= self.num_frames
     
-    def get_averaged_results(self) -> List[Dict[str, float]]:
+    def get_averaged_results(self) -> List[Dict[str, float | int]]:
         """Compute averaged poses from all collected frames."""
         averaged = []
-        for obj_id, poses in self.accumulated_poses.items():
+        for obj_id in sorted(self.accumulated_poses):
+            poses = self.accumulated_poses[obj_id]
             if not poses:
                 continue
                 
             # Average all coordinate fields
-            avg_pose = {"object_number": obj_id}
+            avg_pose: Dict[str, float | int] = {"object_number": obj_id}
             for key in ["x_1", "y_1", "z_1", "x_2", "y_2", "z_2"]:
                 values = [p[key] for p in poses if key in p and p[key] != 0]
                 if values:
@@ -85,7 +111,19 @@ class CaptureSession:
         if self.verbose:
             print(f"[CAPTURE] Averaged results: {averaged}")
         return averaged
-    
+
+    def clear_captures(self) -> None:
+        os.makedirs(CAPTURES_DIR, exist_ok=True)
+
+        # Clear previous captured images in the directory
+        for filename in os.listdir(CAPTURES_DIR):
+            file_path = os.path.join(CAPTURES_DIR, filename)
+            try:
+                if os.path.isfile(file_path):
+                    os.unlink(file_path)
+            except Exception as e:
+                print(f"[CAPTURE] Warning: Could not delete {file_path}: {e}")
+        
     def save_cropped_images(self, base_frame: np.ndarray) -> List[str]:
         """Save cropped images for each captured object.
         
@@ -97,7 +135,9 @@ class CaptureSession:
         """
         os.makedirs(CAPTURES_DIR, exist_ok=True)
         saved_paths = []
-        
+
+        self.clear_captures()  # Clear previous captures before saving new ones
+
         for obj_id, frame_data_list in self.object_frame_data.items():
             if not frame_data_list:
                 continue
@@ -140,7 +180,7 @@ class CaptureSession:
         return self.frames_collected >= self.num_frames
 
 
-def run_detection(frame: np.ndarray, cropper: ImageCropper, model) -> Tuple[List[int], List[Tuple[np.ndarray, Tuple[int, int], Tuple[int, int], int, int]], np.ndarray]:
+def run_detection(frame: np.ndarray, cropper: ImageCropper, model, tracker: Optional[ObjectTracker] = None) -> Tuple[List[int], List[Tuple[np.ndarray, Tuple[int, int], Tuple[int, int], int, int]], np.ndarray]:
     """Run object detection on a frame and return detected object IDs, contours data, and annotated image.
     
     Returns:
@@ -162,7 +202,7 @@ def run_detection(frame: np.ndarray, cropper: ImageCropper, model) -> Tuple[List
     object_ids = []
     contours_data = []
     for contour in contours:
-        if contour.size < 180 or contour.size > 1500:
+        if contour.size < 300 or contour.size > 1000:
             continue
         
         M = cv2.moments(contour)
@@ -179,9 +219,13 @@ def run_detection(frame: np.ndarray, cropper: ImageCropper, model) -> Tuple[List
         cv2.circle(cv_image, segment_p1, 7, (0, 255, 255), -1)
         cv2.circle(cv_image, segment_p2, 7, (0, 255, 255), -1)
         
-        object_ids.append(len(object_ids))  # Sequential IDs based on detection order
         contours_data.append((contour, segment_p1, segment_p2, cx, cy))
     
+    if tracker is None:
+        object_ids = list(range(len(contours_data)))
+    else:
+        object_ids = tracker.update([(data[3], data[4]) for data in contours_data])
+
     return object_ids, contours_data, cv_image
 
 
@@ -235,6 +279,7 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
     # State management
     current_state = InferenceState.INITIALIZING
     capture_session: Optional[CaptureSession] = None
+    object_tracker = ObjectTracker()
     state_lock = threading.Lock()
     latest_command: Optional[Dict] = None
     command_lock = threading.Lock()
@@ -300,7 +345,20 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
             if command:
                 event = command.get("event", "").lower()
                 if "capture" in event:
-                    object_id = command.get("object_id")
+                    requested_object_id = command.get("object_id")
+                    if isinstance(requested_object_id, str):
+                        object_id_text = requested_object_id.removeprefix("object_")
+                        if not object_id_text.isdecimal():
+                            print(f"[INFERENCE] Ignoring invalid object_id: {requested_object_id}")
+                            continue
+                        object_id = int(object_id_text)
+                    elif isinstance(requested_object_id, int) and not isinstance(requested_object_id, bool):
+                        object_id = requested_object_id
+                    elif requested_object_id is None:
+                        object_id = None
+                    else:
+                        print(f"[INFERENCE] Ignoring invalid object_id: {requested_object_id}")
+                        continue
                     with state_lock:
                         if current_state == InferenceState.READY:
                             if object_id is None:
@@ -328,8 +386,8 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
             frame, depth = frame_queue.get()
             # Keep a copy of the original full frame for cropping
             original_frame = frame.copy()
-            coeff_height = depth_height / frame.shape[0]
-            coeff_width = depth_width / frame.shape[1]
+            coeff_height = 1.0# * depth_height / frame.shape[0]
+            coeff_width = 1.0# * depth_width / frame.shape[1]
             
             # Handle DETECTING state - run detection to find all objects
             with state_lock:
@@ -343,10 +401,13 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
                 print("[INFERENCE] DETECTING objects...")
                 
                 # Run detection
-                detected_object_ids, detected_contours_data, cv_image = run_detection(frame, cropper, model)
+                detected_object_ids, detected_contours_data, cv_image = run_detection(
+                    frame, cropper, model, object_tracker
+                )
                 
                 if detected_object_ids:
                     # Publish objects_detected message
+                    detected_object_ids.sort()
                     mqtt_client.publish_objects_detected(detected_object_ids)
                     print(f"[INFERENCE] Detected {len(detected_object_ids)} objects: {detected_object_ids}")
                     
@@ -392,7 +453,7 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
             results = []
             contours_data = []  # Store contour data for cropping later
             for contour in contours:
-                if contour.size < 180 or contour.size > 1500:
+                if contour.size < 300 or contour.size > 1000:
                     continue
                 
                 M = cv2.moments(contour)
@@ -412,6 +473,8 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
                 results.append({"1": segment_p1, "2": segment_p2})
                 # Store data needed for cropping: contour, segment points, centroid
                 contours_data.append((contour, segment_p1, segment_p2, cx, cy))
+
+            object_ids = object_tracker.update([(data[3], data[4]) for data in contours_data])
             
             # Convert pixel coordinates to 3D poses
             filtered_depth = cv2.medianBlur(depth, 5)
@@ -428,7 +491,7 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
             
             if state == InferenceState.CAPTURING and session and message:
                 # Pass both message and contour data for frame storage
-                capture_complete = session.add_frame_results(message, cv_image, contours_data)
+                capture_complete = session.add_frame_results(message, cv_image, contours_data, object_ids)
                 
                 if capture_complete:
                     # Compute averaged results and publish

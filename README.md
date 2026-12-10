@@ -98,7 +98,7 @@ mosquitto_pub -t /command -m '{"event": "capture", "object_id": 0}'
 }
 ```
 - Coordinates in **meters** (converted from mm)
-- `object_id`: zero-padded 3-digit format (object_000, object_001, ...)
+- `object_id`: zero-padded 3-digit format (object_000, object_001, ...). IDs are assigned when an object is first detected and tracked by centroid across frames; they remain stable while the object stays in view, but reset when the inference process restarts.
 - `points`: array of two 3D points [x, y, z] representing the object segment
 
 **Objects Detected Message** (published to `/results` when general capture is requested):

@@ -63,7 +63,7 @@ def pixel2pose(
     camera_type: str = "realsense",
     depth_intrinsics: Any = None,
     extrinsic: Any = None,
-) -> List[Dict[str, float]]:
+) -> List[Dict[str, float | int]]:
     """Convert pixel coordinates to physical 3D coordinates.
     
     Args:
@@ -86,7 +86,7 @@ def pixel2pose(
     else:
         coord_converter = convert_depth_to_phys_coord_using_realsense
 
-    message: List[Dict[str, float]] = []
+    message: List[Dict[str, float | int]] = []
     cropper = ImageCropper(
         DEFAULT_CAMERA_CONFIG.crop_width,
         DEFAULT_CAMERA_CONFIG.crop_height,
