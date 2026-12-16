@@ -151,7 +151,7 @@ def blob_height_local(contour_full: np.ndarray, depth: np.ndarray, coeff_height:
     return float(np.median(around)) - float(np.median(inside))
 
 
-def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: Queue, event_queue: Queue, capture_frames: int = 10, objects_queue: Queue = None, crop_queue: Queue = None, result_frame_queue: Queue = None, verbose: bool = False, sleep: float = 0.0, depth_height: int = 720, depth_width: int = 1280, camera_type: str = "realsense") -> None:
+def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: Queue, event_queue: Queue, capture_frames: int = 10, objects_queue: Queue = None, crop_queue: Queue = None, verbose: bool = False, sleep: float = 0.0, depth_height: int = 720, depth_width: int = 1280, camera_type: str = "realsense") -> None:
     state = INITIALIZING  # state sent to the orchestrator
     capture = None        # capture in progress, requested by the orchestrator
     send_queue.put(("status", status_message(state)))
@@ -445,16 +445,23 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
             if track_id is not None:
                 cv2.putText(cv_image, str(track_id), (cx + 10, cy), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (*color, 255), 2, cv2.LINE_AA)
 
-        # Send every currently tracked artifact's outline and pose to the ArUco
+        # Send every currently tracked artifact's outline, grasp and pose to the ArUco
         # node, built from the tracker (not just this cycle's fresh detections)
         # so a briefly occluded artifact keeps being sent with its last known
         # outline instead of disappearing from the grid while it is only
         # temporarily missed. The pose is shown on the web page's info panel.
         if objects_queue is not None and not objects_queue.full():
-            objects_queue.put([
-                {"id": track_id, "contour": track.contour, "pose": track.pose if track.pose_valid else None}
-                for track_id, track in tracker.tracks.items()
-            ])
+            items = []
+            for track_id, track in tracker.tracks.items():
+                items.append({
+                    "id": track_id,
+                    "contour": track.contour,
+                    # The two grasp points and the center, same shape as a contour.
+                    "grasp": np.array([[track.segment["1"]], [track.segment["2"]], [track.centroid]]),
+                    "misses": track.miss_count,
+                    "pose": track.pose if track.pose_valid else None,
+                })
+            objects_queue.put(items)
 
         # Capture in progress: when enough clear cycles were collected, send the
         # results to the orchestrator and go back to ready.
@@ -477,11 +484,6 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
                 send_queue.put(("status", status_message(state)))
 
         cv2.imwrite("result.png", cv_image)
-
-        # Also send the annotated frame to the ArUco node, which shows it as a
-        # live video next to the grid view on the web page.
-        if result_frame_queue is not None and not result_frame_queue.full():
-            result_frame_queue.put(cv2.cvtColor(cv_image, cv2.COLOR_BGRA2BGR))
 
         if sleep > 0:
             time.sleep(sleep)

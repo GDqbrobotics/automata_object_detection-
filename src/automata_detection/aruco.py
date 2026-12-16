@@ -12,6 +12,7 @@ from .grid import GridFilter, find_grid_corners, grid_to_pixel, largest_distance
 
 # --- Settings (easy to change) ---
 STREAM_PORT = 8090            # open http://localhost:8090 in a browser to watch the video
+JPEG_QUALITY = 80             # quality of the video (0..100): higher is sharper but heavier
 SNAPSHOT_INTERVAL_S = 5.0     # save aruco_result.png every few seconds
 # Color of the row/column labels drawn on the grid border (BGR, red like the grid).
 LABEL_COLOR = (0, 0, 255)
@@ -33,8 +34,10 @@ GRID_LOST_FRAMES = 45
 # After the mat moved, keep computing the cells again for this long: the outlines
 # come from the inference node a little later than the grid.
 SETTLE_S = 2.0
+# An outline not found for more than this many inference cycles is no longer drawn.
+MAX_MISSES_DRAWN = 2
 # The latest images (already encoded as JPEG) that the live streams send to the
-# browser: one for the ArUco grid view, one for the inference view.
+# browser: one for the ArUco grid view, one for the grasp view.
 latest_jpeg = {"aruco": None, "inference": None}
 jpeg_lock = threading.Lock()
 # The latest artifact info (id, cells, grasp pose) as encoded JSON, polled by the page.
@@ -209,21 +212,24 @@ class MJPEGHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def send_mjpeg(self, name):
-        """Send the latest frames of one stream as an endless MJPEG video."""
+        """Send the new frames of one stream as an endless MJPEG video."""
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
         self.end_headers()
+        last_sent = None
         try:
             while True:
                 with jpeg_lock:
                     jpeg = latest_jpeg[name]
-                if jpeg is not None:
+                # Send each frame only once.
+                if jpeg is not None and jpeg is not last_sent:
                     self.wfile.write(b"--frame\r\n")
                     header = "Content-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpeg)
                     self.wfile.write(header.encode("ascii"))
                     self.wfile.write(jpeg)
                     self.wfile.write(b"\r\n")
-                time.sleep(0.03)  # about 30 frames per second
+                    last_sent = jpeg
+                time.sleep(0.005)
         except Exception:
             # The browser closed or reloaded the page: just stop this stream.
             pass
@@ -240,7 +246,7 @@ def start_stream_server(port): #start the video stream server in the background
 
 
 def publish_to_stream(image, name="aruco"): #Encode the image as JPEG and give it to one stream
-    ok, buffer = cv2.imencode(".jpg", image)
+    ok, buffer = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
     if ok:
         with jpeg_lock:
             latest_jpeg[name] = buffer.tobytes()
@@ -495,11 +501,54 @@ def draw_heatmap(image, transform, cells_by_id):
             fill_cell(image, poly, color, MAX_ALPHA * coverage)
 
 
-def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue=None, result_frame_queue=None, verbose=False, sleep=0.0, camera_type="realsense"):
+def transform_item(item, matrix):
+    """Copy of an artifact with its outline and grasp points mapped through a 3x3 matrix."""
+    moved = dict(item)
+    moved["contour"] = cv2.perspectiveTransform(item["contour"].astype(np.float32), matrix)
+    moved["grasp"] = cv2.perspectiveTransform(item["grasp"].astype(np.float32), matrix)
+    return moved
+
+
+def draw_grasps(image, items, matrix):
+    """Draw outline, grasp segment and id of each artifact. The matrix maps them to the image."""
+    for item in items:
+        if item["misses"] > MAX_MISSES_DRAWN:
+            continue
+        color = ARTIFACT_COLORS[item["id"] % len(ARTIFACT_COLORS)]
+        moved = transform_item(item, matrix)
+        contour = np.round(moved["contour"]).astype(np.int32)
+        point_1, point_2, center = np.round(moved["grasp"][:, 0]).astype(int).tolist()
+        cv2.drawContours(image, [contour], -1, color, 2, cv2.LINE_AA)
+        cv2.circle(image, center, 6, color, 2, cv2.LINE_AA)
+        cv2.line(image, point_1, point_2, color, 2, cv2.LINE_AA)
+        cv2.circle(image, point_1, 7, (0, 255, 255), -1, cv2.LINE_AA)
+        cv2.circle(image, point_2, 7, (0, 255, 255), -1, cv2.LINE_AA)
+        cv2.putText(image, str(item["id"]), (center[0] + 10, center[1]), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2, cv2.LINE_AA)
+
+
+def draw_grasp_view(frame, crop, outlines, n_cols, n_rows):
+    """The live frame straightened on the grid, with the grasps drawn on it.
+
+    The outlines are in grid coordinates (cells), so they stay on the fragments
+    also while the mat moves.
+    """
+    size = (crop["width"], crop["height"])
+    view = cv2.warpPerspective(frame, crop["matrix"], size, flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+    margin = crop["margin"]
+    cells_to_view = np.array([
+        [(crop["width"] - 2 * margin) / n_cols, 0.0, margin],
+        [0.0, (crop["height"] - 2 * margin) / n_rows, margin],
+        [0.0, 0.0, 1.0],
+    ])
+    draw_grasps(view, outlines.values(), cells_to_view)
+    return view
+
+
+def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue=None, verbose=False, sleep=0.0, camera_type="realsense"):
     """ArUco node: read color frames, detect the markers, draw the grid overlay.
 
     It serves a web page at http://localhost:8090 with two live videos (the
-    grid view and the inference view) plus a realtime panel with each artifact's
+    grid view and the grasp view) plus a realtime panel with each artifact's
     occupied cells and grasp pose, and saves aruco_result.png every few seconds.
     It also colors the grid cells occupied by each artifact (using the outlines
     sent by the inference node).
@@ -507,14 +556,13 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
     Args:
         frame_queue: queue with (color image, reduced depth image) from the camera.
         parameters_queue: camera intrinsics (not used yet, needed later for 3D).
-        objects_queue: [{"id": artifact_id, "contour": outline, "pose": ...}, ...]
-            from the inference node, full-frame coords, tagged with the artifact's
-            stable id so a cell's color/occupancy stays linked to one physical
-            artifact; the pose is shown on the web page.
+        objects_queue: [{"id": artifact_id, "contour": outline, "grasp": points,
+            "misses": count, "pose": ...}, ...] from the inference node,
+            full-frame coords, tagged with the artifact's stable id so a cell's
+            color/occupancy stays linked to one physical artifact; the pose is
+            shown on the web page.
         crop_queue: where to send the grid's rectified crop so the inference
             node's crop follows the grid instead of being static.
-        result_frame_queue: annotated frames from the inference node (what
-            result.png shows), served as the second video on the web page.
         verbose: print debug information.
         sleep: time to wait between iterations.
         camera_type: "realsense" or "orbbec".
@@ -546,6 +594,7 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
     objects_dirty = False     # True when a new outlines payload arrived
     settle_until = 0.0        # until this time every id's cells are recomputed (the mat moved)
     cells_by_id = {}          # cached: {artifact_id: {(col, row): coverage}}
+    outlines = {}             # {artifact_id: item with outline and grasp in grid coordinates}
     last_sent_corners = None  # grid corners (image px) of the last crop sent to inference
 
     while True:
@@ -562,11 +611,6 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
             if objects_queue is not None and not objects_queue.empty():
                 objects = objects_queue.get()
                 objects_dirty = True
-
-            # Pick up the latest annotated inference frame and show it as the
-            # second video on the web page.
-            if result_frame_queue is not None and not result_frame_queue.empty():
-                publish_to_stream(result_frame_queue.get(), "inference")
 
             # Detect the markers on the gray version of the image.
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -602,6 +646,8 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
                 if frames_without_markers >= GRID_LOST_FRAMES and not grid_lost:
                     grid_lost = True
                     grid.reset()
+                    cells_by_id = {}
+                    outlines = {}
                     # Force an unconditional crop send when the grid comes back,
                     # so the inference node also learns the grid returned.
                     last_sent_corners = None
@@ -632,7 +678,9 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
 
             # Draw the last known grid (stays on screen even if a marker is missed).
             transform = grid.transform()
+            crop = None
             if transform is not None:
+                crop = build_crop_message(grid.corners, n_cols, n_rows)
                 draw_grid(image, transform, n_cols, n_rows)
                 draw_labels(image, transform, n_cols, n_rows)
 
@@ -640,21 +688,19 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
                 # the grid. Sent only when a corner really moved. Freshest wins:
                 # a stale crop the inference did not consume yet is replaced,
                 # never left in the queue to be applied late.
-                if crop_queue is not None:
+                if crop_queue is not None and crop is not None:
                     if last_sent_corners is None or largest_distance(last_sent_corners, grid.corners) > CROP_CHANGE_PX:
-                        message = build_crop_message(grid.corners, n_cols, n_rows)
-                        if message is not None:
-                            if crop_queue.full():
-                                try:
-                                    crop_queue.get_nowait()
-                                except Exception:
-                                    pass
-                            crop_queue.put(message)
-                            last_sent_corners = grid.corners
-                            # Also a slow move must update the cells.
-                            settle_until = time.time() + SETTLE_S
-                            if verbose:
-                                print("[ARUCO] New crop sent: %dx%d px" % (message["width"], message["height"]))
+                        if crop_queue.full():
+                            try:
+                                crop_queue.get_nowait()
+                            except Exception:
+                                pass
+                        crop_queue.put(crop)
+                        last_sent_corners = grid.corners
+                        # Also a slow move must update the cells.
+                        settle_until = time.time() + SETTLE_S
+                        if verbose:
+                            print("[ARUCO] New crop sent: %dx%d px" % (crop["width"], crop["height"]))
 
                 # Update which cells each artifact occupies, when new outlines
                 # arrive. An artifact already there keeps its cells untouched,
@@ -666,16 +712,21 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
                     for stale_id in list(cells_by_id.keys()):
                         if stale_id not in current_ids:
                             del cells_by_id[stale_id]
+                            del outlines[stale_id]
 
                     mat_moved = time.time() < settle_until
                     for item in objects:
-                        if item["id"] in cells_by_id and not mat_moved:
-                            continue
-                        cells_by_id[item["id"]] = fragment_cells(
-                            transform, item["contour"], n_cols, n_rows,
-                            DEFAULT_GRID_CONFIG.occupancy_threshold,
-                            DEFAULT_GRID_CONFIG.coverage_samples,
-                        )
+                        new_item = item["id"] not in cells_by_id
+                        if new_item or mat_moved:
+                            cells_by_id[item["id"]] = fragment_cells(
+                                transform, item["contour"], n_cols, n_rows,
+                                DEFAULT_GRID_CONFIG.occupancy_threshold,
+                                DEFAULT_GRID_CONFIG.coverage_samples,
+                            )
+                        # The outlines are a bit late: while the mat moves keep the
+                        # old ones, which follow the grid.
+                        if new_item or not mat_moved:
+                            outlines[item["id"]] = transform_item(item, np.linalg.inv(transform))
 
                     objects_dirty = False
 
@@ -697,9 +748,18 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
                         names = [cell_name(col, row) for (col, row) in sorted(occupied.keys(), key=lambda rc: (rc[1], rc[0]))]
                         records["current"][item["id"]] = {"cells": " ".join(names), "pose": item.get("pose")}
 
-            # Send the image to the live stream every frame, and refresh the
+            # Second video: the straightened mat with the grasps. Without a grid
+            # it is the whole frame.
+            if crop is not None:
+                view = draw_grasp_view(frame, crop, outlines, n_cols, n_rows)
+            else:
+                view = frame.copy()
+                draw_grasps(view, objects or [], np.eye(3))
+
+            # Send the images to the live streams every frame, and refresh the
             # info panel (cells + grasp poses) the web page polls.
             publish_to_stream(image, "aruco")
+            publish_to_stream(view, "inference")
             publish_info(objects, cells_by_id, camera_type)
 
             # Save a snapshot to disk only every few seconds.

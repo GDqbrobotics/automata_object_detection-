@@ -6,7 +6,7 @@ sys.path.insert(0, 'src')
 import cv2
 import numpy as np
 
-from automata_detection.aruco import build_crop_message, fragment_cells
+from automata_detection.aruco import build_crop_message, draw_grasp_view, fragment_cells, transform_item
 from automata_detection.grid import MARKER_PLACES, GridFilter, find_grid_corners, largest_distance, marker_grid_position
 
 K = np.array([[690.0, 0, 640.0], [0, 690.0, 360.0], [0, 0, 1.0]])
@@ -136,6 +136,33 @@ def test_cells_and_crop():
     print("OK: cells and crop follow the perspective of the mat")
 
 
+def test_grasp_view_follows_the_mat():
+    # A fragment on the mat, seen by the inference before the mat moved.
+    outline = np.array([[[3.0, 2.0]], [[4.0, 2.0]], [[4.0, 3.0]], [[3.0, 3.0]]])
+    grasp = np.array([[[3.3, 2.5]], [[3.7, 2.5]], [[3.5, 2.5]]])
+    item = {"id": 1, "contour": outline, "grasp": grasp, "misses": 0, "pose": None}
+    before = simulate()[3]
+    seen = transform_item(item, before)
+    outlines = {1: transform_item(seen, np.linalg.inv(before))}
+
+    # The mat moved: the old outline must still be around the fragment.
+    after = simulate(mat_angle_deg=12)[3]
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    cv2.fillPoly(frame, [np.round(transform_item(item, after)["contour"]).astype(np.int32)], (90, 90, 90))
+    crop = build_crop_message(true_corners(after).astype(np.float32), 10, 6)
+    plain = draw_grasp_view(frame, crop, {}, 10, 6)
+    drawn = draw_grasp_view(frame, crop, outlines, 10, 6)
+    fragment_box = cv2.boundingRect((plain[:, :, 0] > 45).astype(np.uint8))
+    drawn_box = cv2.boundingRect((cv2.absdiff(plain, drawn).max(axis=2) > 60).astype(np.uint8))
+    assert np.abs(np.array(fragment_box) - np.array(drawn_box)).max() <= 4
+
+    # An outline not seen any more is not drawn.
+    outlines[1]["misses"] = 99
+    assert (draw_grasp_view(frame, crop, outlines, 10, 6) == plain).all()
+
+    print("OK: the outlines stay on the fragments when the mat moves")
+
+
 if __name__ == "__main__":
     try:
         test_tilted_camera_any_mat_rotation()
@@ -143,6 +170,7 @@ if __name__ == "__main__":
         test_covered_mat()
         test_filter_is_still_but_follows_real_moves()
         test_cells_and_crop()
+        test_grasp_view_follows_the_mat()
         print("\nSUCCESS: all grid tests passed!")
     except Exception as e:
         print(f"FAILED: {e}")

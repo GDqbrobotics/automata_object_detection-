@@ -35,7 +35,7 @@ The application runs four processes that communicate through
       ├─────────────────────────┘  │  │
       │                            │  │ crop_queue
       │  aruco_frame_queue         ▼  │
-      └────────────────────────▶ [ ARUCO ]   objects_queue, result_frame_queue
+      └────────────────────────▶ [ ARUCO ]   objects_queue
 ```
 
 | Process | Module | Responsibility |
@@ -270,8 +270,8 @@ Tunables that still live in the code:
 - **Depth range** for Orbbec in `camera_orbbec.py`: `MIN_DEPTH = 20 mm`,
   `MAX_DEPTH = 10000 mm`.
 - **BiRefNet input size**: `1024×1024` in `model.py`.
-- **Crop margin around the grid** and ArUco stream settings at the top of
-  `aruco.py`, including `GRID_LOST_FRAMES` (consecutive frames with no ArUco
+- **Crop margin around the grid** and ArUco stream settings (`JPEG_QUALITY`)
+  at the top of `aruco.py`, including `GRID_LOST_FRAMES` (consecutive frames with no ArUco
   marker at all before the mat counts as removed and the artifact ids are reset).
 - **Grid position** at the top of `grid.py`: distance of the marker boards from the
   grid (`MARGIN_X_MM`, `MARGIN_Y_MM`), place of each marker id in its board
@@ -486,8 +486,9 @@ file also reserves one NVIDIA GPU for the container.
 
 ## Output
 
-- **Web page at `http://localhost:8090`** — two live videos side by side (the
-  ArUco grid view and the annotated inference view) plus a realtime panel with
+- **Web page at `http://localhost:8090`** — two live videos side by side at the
+  camera frame rate (the ArUco grid view, and the straightened mat with outlines
+  and grasps, refreshed at every inference cycle) plus a realtime panel with
   each artifact's id, occupied cells and grasp pose (endpoints in the camera
   frame, m for RealSense / mm for Orbbec). The individual streams are also
   available at `/aruco` and `/inference`, the raw info JSON at `/data`.

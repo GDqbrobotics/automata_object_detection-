@@ -52,17 +52,13 @@ def main() -> None:
     aruco_frame_queue = Queue(maxsize=1)
     aruco_parameters_queue = Queue(maxsize=1)
 
-    # Fragment outlines from inference to the ArUco node, used to color the
-    # occupied grid cells. maxsize=1 so only the freshest result is kept.
+    # Fragment outlines and grasps from inference to the ArUco node, used to color
+    # the occupied grid cells and for the grasp video. maxsize=1 so only the freshest result is kept.
     objects_queue = Queue(maxsize=1)
 
     # Grid bounding box from the ArUco node to inference, so the crop that
     # BiRefNet runs on follows the grid instead of being static.
     crop_queue = Queue(maxsize=1)
-
-    # Annotated inference frames (what result.png shows) from inference to the
-    # ArUco node, which serves them as a second video on the web page.
-    result_frame_queue = Queue(maxsize=1)
 
     read_process = Process(
         target=read_camera,
@@ -103,7 +99,6 @@ def main() -> None:
             "capture_frames": args.capture_frames,
             "objects_queue": objects_queue,
             "crop_queue": crop_queue,
-            "result_frame_queue": result_frame_queue,
             "verbose": args.verbose,
             "sleep": args.inference_sleep,
             "camera_type": args.camera_type,
@@ -117,7 +112,6 @@ def main() -> None:
             "parameters_queue": aruco_parameters_queue,
             "objects_queue": objects_queue,
             "crop_queue": crop_queue,
-            "result_frame_queue": result_frame_queue,
             "verbose": args.verbose,
             "sleep": args.inference_sleep,
             "camera_type": args.camera_type,
