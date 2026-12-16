@@ -279,12 +279,20 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
         # whatever its rotation in the camera image. BiRefNet only ever sees the
         # mat (plus the small margin), like it did with a well-tuned static crop.
         warped = cv2.warpPerspective(frame, crop_matrix, (crop_width, crop_height), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        # Orbbec frames are BGR, so there the model sees red and blue swapped. This is
+        # left on purpose: in our tests a small dark fragment was found more often this way.
         base_image = Image.fromarray(warped)
 
         if verbose:
             print("[INFERENCE] Inference on image of size", base_image.size)
 
         annotated_image, _ = extract_object(model, base_image)
+
+        # The frame waiting in the queue got old during the segmentation: drop it,
+        # so the next cycle starts from a new one.
+        if not frame_queue.empty():
+            frame_queue.get()
+
         cv_image = np.array(annotated_image.convert("RGBA"))
         cv_image = cv2.cvtColor(cv_image, cv2.COLOR_RGBA2BGRA)
 

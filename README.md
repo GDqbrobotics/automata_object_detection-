@@ -269,7 +269,9 @@ Tunables that still live in the code:
 
 - **Depth range** for Orbbec in `camera_orbbec.py`: `MIN_DEPTH = 20 mm`,
   `MAX_DEPTH = 10000 mm`.
-- **BiRefNet input size**: `1024×1024` in `model.py`.
+- **BiRefNet input size**: `1024×672` (width × height) in `model.py`, same proportions
+  as the crop of the mat. Below about `960×608` a small dark
+  fragment (10 × 15 mm) was not found any more in every frame.
 - **Crop margin around the grid** and ArUco stream settings (`JPEG_QUALITY`)
   at the top of `aruco.py`, including `GRID_LOST_FRAMES` (consecutive frames with no ArUco
   marker at all before the mat counts as removed and the artifact ids are reset).

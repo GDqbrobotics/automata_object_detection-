@@ -7,7 +7,9 @@ from torchvision import transforms
 
 from BiRefNet.models.birefnet import BiRefNet
 
-_IMAGE_SIZE = (1024, 1024)
+# Input size of the network (height, width): same proportions as the crop of the mat,
+# so the image is not distorted. Both must be multiples of 32.
+_IMAGE_SIZE = (672, 1024)
 
 
 def load_model(device: str = "cuda") -> BiRefNet:
