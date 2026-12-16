@@ -1,3 +1,4 @@
+import random
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -7,9 +8,9 @@ class Track:
 
     def __init__(self, track_id: int, centroid: Tuple[int, int], contour, segment: Dict[str, Tuple[int, int]]) -> None:
         self.id = track_id
-        # Id sent to the orchestrator. The track id restarts from 1 with every mat,
-        # this one never repeats (digits only: seconds since 1970 + track id).
-        self.object_id = "%d%03d" % (time.time(), track_id)
+        # Id sent to the orchestrator: microseconds + 4 random digits. The track id
+        # restarts from 1 with every mat, this one does not.
+        self.object_id = "%d%d" % (time.time() * 1000000 % 1000000, random.randint(1000, 9999))
         self.centroid = centroid
         self.contour = contour
         self.segment = segment  # full-frame grasp segment endpoints, kept to (re)estimate the pose

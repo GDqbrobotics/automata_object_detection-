@@ -365,7 +365,7 @@ orchestrator, measures the artifacts and answers, all over MQTT (JSON, QoS 1).
 
 | Topic | Direction | Message |
 |---|---|---|
-| `automata/subsystem/vision/event` | orchestrator → vision | `{"event": "capture"}` (every artifact) or `{"event": "capture", "object_id": "1797413161001"}` (only that one) |
+| `automata/subsystem/vision/event` | orchestrator → vision | `{"event": "capture"}` (every artifact) or `{"event": "capture", "object_id": "4821937356"}` (only that one) |
 | `automata/subsystem/vision/status` | vision → orchestrator | `{"state": "ready"}`, sent when the state changes |
 | `automata/subsystem/vision/response` | vision → orchestrator | the results, see below |
 
@@ -380,22 +380,23 @@ orchestrator, measures the artifacts and answers, all over MQTT (JSON, QoS 1).
 
 **Results.** A capture of every artifact sends one `objects_detected` message,
 then one `object_points` message per artifact. A capture with an `object_id`
-sends only its `object_points`. The state goes back to `ready` after the last one.
+sends the same list, but only the `object_points` of that artifact. The state
+goes back to `ready` after the last one.
 
 ```json
-{"type": "objects_detected", "objects": ["1797413161001", "1797413161002"], "count": 2}
-{"type": "object_points", "object_id": "1797413161001", "points": [[0.172, 0.011, 0.700], [0.172, -0.013, 0.700]]}
+{"type": "objects_detected", "objects": ["4821937356", "4822015478"], "count": 2}
+{"type": "object_points", "object_id": "4821937356", "points": [[0.172, 0.011, 0.700], [0.172, -0.013, 0.700]]}
 ```
 
 - `points` are the two ends of the grasp segment, in **meters**, in the camera frame.
-- `object_id` never repeats, not even after a new mat or a restart. It stays the
+- `object_id` is a new random number for every artifact, also after a new mat. It stays the
   same as long as the artifact is tracked. It is **not** the small id shown on
   the web page, which restarts from 1 with every mat.
 - The poses are measured again during the capture, so they are the current ones.
 - A capture needs `--capture-frames` consecutive inference cycles with a clear
   view (default 10). A hand or the robot arm over the table restarts the count;
   after 10 times that number of cycles the capture is abandoned.
-- When nothing is found (empty table, unknown `object_id`, capture abandoned)
+- When nothing is found (empty table, capture abandoned)
   the state goes back to `ready` without any result.
 - Send the events **without the retain flag**: retained events are ignored.
 

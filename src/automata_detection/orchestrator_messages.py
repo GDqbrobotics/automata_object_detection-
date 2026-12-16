@@ -82,15 +82,11 @@ class Capture:
 
     def result_messages(self):
         """The messages for the response topic (an empty list when nothing was found)."""
-        if self.object_id is not None:
-            if self.object_id not in self.poses:
-                return []
-            return [object_points_message(self.object_id, self.poses[self.object_id])]
-
         if not self.poses:
             return []
-        object_ids = sorted(self.poses)
-        messages = [objects_detected_message(object_ids)]
-        for object_id in object_ids:
-            messages.append(object_points_message(object_id, self.poses[object_id]))
+        # The list always has every artifact, the points only the requested ones.
+        messages = [objects_detected_message(self.poses)]
+        for object_id, pose in self.poses.items():
+            if self.object_id is None or self.object_id == object_id:
+                messages.append(object_points_message(object_id, pose))
         return messages
