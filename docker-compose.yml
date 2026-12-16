@@ -18,6 +18,7 @@ services:
       - .:/home/workspace
       - /tmp/.X11-unix:/tmp/.X11-unix
       - /dev:/dev
+      - /etc/localtime:/etc/localtime:ro  # local time in artefact_records.txt
     device_cgroup_rules:
       - 'c 81:* rmw'
       - 'c 189:* rmw'
