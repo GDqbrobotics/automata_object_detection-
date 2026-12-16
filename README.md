@@ -66,6 +66,7 @@ src/automata_detection/
 ├── tracker.py                  Stable identity of the artifacts across cycles.
 ├── aruco.py                    Occupied cells, web page, daily records.
 ├── grid.py                     Position of the mat grid, from the markers and the depth.
+├── mat_color.py                Adds the fragments that BiRefNet missed, using the color of the mat.
 ├── orchestrator_messages.py    Messages exchanged with the orchestrator.
 └── mqtt.py                     MQTT client.
 BiRefNet/                       Git submodule with the segmentation model.
@@ -243,8 +244,12 @@ Other tunables in `config.py` (not CLI flags):
 
 - **Detection filters** (`DetectionConfig`): `alpha_threshold` (default `250`,
   mask pixels at or above it count as object — phantom masks are usually
-  weaker), `min_contour_size` / `max_contour_size` (default `200` / `4000`,
-  contours outside this range are rejected as noise or oversized blobs).
+  weaker), `min_contour_size` / `max_contour_size` (default `100` / `4000`,
+  contours outside this range are rejected as noise or oversized blobs),
+  `mat_color_distance` (default `15.0`): BiRefNet can lose small dark fragments,
+  so everything inside the grid with a color different from the mat is added too.
+  Raise it if the mat itself is detected, lower it if a fragment with a color
+  similar to the mat is missed.
 - **Depth filters** (`DepthFilterConfig`): `max_artifact_height_mm`
   (default `40`) — a segmented blob that sticks out of the table more than this
   is treated as a hand or robot arm, not a fragment, and is ignored;
@@ -297,7 +302,11 @@ re-detected:
   survive the confirmation. At confirmation the blob must also rise at least
   `min_artifact_height_mm` above its local surroundings (averaged over the
   confirmation cycles), or it is discarded as flat mat texture; a blob whose
-  depth cannot be judged (dark material, no IR return) is always kept.
+  depth cannot be judged (dark material, no IR return, or smaller than about
+  2 × 2 cm) is always kept.
+- Fragments can be close to each other. A blob inside the outline of a known
+  fragment is a piece of it (split segmentation) and gets no id, unless the split
+  lasts more than `miss_limit` cycles; a blob outside is another fragment.
 - A confirmed fragment gets an id and its pose is estimated **once**. Fragments
   confirmed in the same cycle (the normal case when the mat is placed with all
   its fragments already on it) get their ids in **reading order** of the grid:

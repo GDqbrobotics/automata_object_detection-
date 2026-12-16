@@ -2,6 +2,8 @@ import random
 import time
 from typing import Dict, List, Optional, Tuple
 
+import cv2
+
 
 class Track:
     """One tracked artifact: its identity, its last known position, and its pose."""
@@ -17,6 +19,12 @@ class Track:
         self.pose: Optional[Dict[str, float]] = None
         self.pose_valid = False
         self.miss_count = 0
+        self.split_count = 0  # cycles in a row seen in more than one piece
+
+
+def _is_inside(outline, point: Tuple[float, float]) -> bool:
+    """True when the point is inside the outline."""
+    return cv2.pointPolygonTest(outline, (float(point[0]), float(point[1])), False) >= 0
 
 
 def _distance(point_a: Tuple[float, float], point_b: Tuple[float, float]) -> float:
@@ -110,6 +118,23 @@ class ArtifactTracker:
             matched_tracks.add(track_id)
             detection_track_ids[det_index] = track_id
 
+        # Leftover detections: candidates for new artifacts, unless they are inside
+        # the last outline of a track matched this same cycle (a split blob of the
+        # same fragment). Another fragment close to it is outside the outline.
+        leftover = []
+        split_track_ids = set()
+        for det_index, detection in enumerate(detections):
+            if detection_track_ids[det_index] is not None:
+                continue
+            is_split = False
+            for track_id in matched_tracks:
+                if _is_inside(self.tracks[track_id].contour, detection["centroid"]):
+                    split_track_ids.add(track_id)
+                    is_split = True
+                    break
+            if not is_split:
+                leftover.append(det_index)
+
         # Refresh matched tracks: only position updates, the pose is left untouched.
         for det_index, track_id in enumerate(detection_track_ids):
             if track_id is None:
@@ -117,25 +142,15 @@ class ArtifactTracker:
             detection = detections[det_index]
             track = self.tracks[track_id]
             track.centroid = detection["centroid"]
-            track.contour = detection["contour"]
             track.segment = detection["segment"]
             track.miss_count = 0
-
-        # Leftover detections: candidates for new artifacts, unless they sit on
-        # top of a track matched this same cycle (a split blob of the same fragment).
-        leftover = []
-        for det_index, detection in enumerate(detections):
-            if detection_track_ids[det_index] is not None:
-                continue
-            is_duplicate = False
-            for other_track_id in detection_track_ids:
-                if other_track_id is None:
-                    continue
-                if _distance(self.tracks[other_track_id].centroid, detection["centroid"]) <= self.match_distance_px:
-                    is_duplicate = True
-                    break
-            if not is_duplicate:
-                leftover.append(det_index)
+            if track_id in split_track_ids and track.split_count < self.miss_limit:
+                # Keep the whole outline, to recognize the other piece also in the
+                # next cycle. A split that lasts is real: two different fragments.
+                track.split_count += 1
+            else:
+                track.contour = detection["contour"]
+                track.split_count = 0
 
         added_ids = []
         if not freeze_misses:
@@ -217,19 +232,11 @@ class ArtifactTracker:
             candidate["det_index"] = det_index
             next_pending.append(candidate)
 
-        # Brand new candidates - skipping a detection that sits on top of another
-        # candidate updated/created this same cycle (a split blob).
+        # Brand new candidates.
         for det_index in leftover:
             if det_index in det_to_pending:
                 continue
             detection = detections[det_index]
-            too_close = False
-            for candidate in next_pending:
-                if _distance(candidate["centroid"], detection["centroid"]) <= self.match_distance_px:
-                    too_close = True
-                    break
-            if too_close:
-                continue
             candidate = {
                 "centroid": detection["centroid"],
                 "contour": detection["contour"],

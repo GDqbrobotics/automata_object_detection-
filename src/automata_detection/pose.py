@@ -8,6 +8,9 @@ from .camera import convert_depth_to_phys_coord_using_realsense
 # to allow the app to work even when pyorbbecsdk is not available (e.g., RealSense mode)
 
 
+DEPTH_RADIUS_PX = 10  # about 7 mm
+
+
 def find_min_segment(cx: int, cy: int, contour: np.ndarray) -> Tuple[Tuple[int, int], Tuple[int, int]]:
     points = contour.squeeze(axis=1)
     translated_contour = points - [cx, cy]
@@ -44,6 +47,23 @@ def find_min_segment(cx: int, cy: int, contour: np.ndarray) -> Tuple[Tuple[int, 
     return result_points
 
 
+def read_depth(depth: np.ndarray, x: int, y: int) -> float:
+    """Depth at one pixel, or 0 if there is no reading there.
+
+    The camera often has no reading on dark fragments: in that case use the
+    readings around the pixel (DEPTH_RADIUS_PX).
+    """
+    value = float(depth[y, x])
+    if value == 0:
+        top = max(y - DEPTH_RADIUS_PX, 0)
+        left = max(x - DEPTH_RADIUS_PX, 0)
+        around = depth[top:y + DEPTH_RADIUS_PX + 1, left:x + DEPTH_RADIUS_PX + 1]
+        around = around[around > 0]
+        if around.size > 0:
+            value = float(np.median(around))
+    return value
+
+
 def segment_to_pose(
     segment: Dict[str, Tuple[int, int]],
     depth: Any,
@@ -65,8 +85,8 @@ def segment_to_pose(
         depth_intrinsics: Intrinsics for the depth camera (required for Orbbec)
         extrinsic: Extrinsic parameters for the camera (required for Orbbec)
     Returns:
-        A dict with x_1, y_1, z_1, x_2, y_2, z_2, or None if the depth reading at
-        either endpoint is invalid (0) and the pose cannot be estimated yet.
+        A dict with x_1, y_1, z_1, x_2, y_2, z_2, or None if there is no depth reading
+        around one of the endpoints and the pose cannot be estimated yet.
     """
     # Select appropriate coordinate conversion function
     coord_converter: Callable[[float, float, float, Any, Any], Tuple[float, float, float]]
@@ -79,15 +99,17 @@ def segment_to_pose(
 
     x1 = segment["1"][0] * coeff_width
     y1 = segment["1"][1] * coeff_height
-    z1 = float(depth[int(y1), int(x1)].item())
-    z1, x1, y1 = coord_converter(x1, y1, z1, depth_intrinsics, extrinsic)
+    z1 = read_depth(depth, int(x1), int(y1))
 
     x2 = segment["2"][0] * coeff_width
     y2 = segment["2"][1] * coeff_height
-    z2 = float(depth[int(y2), int(x2)].item())
-    z2, x2, y2 = coord_converter(x2, y2, z2, depth_intrinsics, extrinsic)
+    z2 = read_depth(depth, int(x2), int(y2))
 
+    # Check before the conversion: with depth 0 the Orbbec SDK returns random numbers.
     if z1 == 0 or z2 == 0:
         return None
+
+    z1, x1, y1 = coord_converter(x1, y1, z1, depth_intrinsics, extrinsic)
+    z2, x2, y2 = coord_converter(x2, y2, z2, depth_intrinsics, extrinsic)
 
     return {"x_1": x1, "y_1": y1, "z_1": z1, "x_2": x2, "y_2": y2, "z_2": z2}

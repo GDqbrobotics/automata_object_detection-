@@ -1,9 +1,16 @@
 import argparse
-from multiprocessing import Process, Queue
+import signal
+import sys
+from multiprocessing import Event, Process, Queue
 
 from .aruco import start_aruco
 from .inference import start_inference
 from .mqtt import mqtt_node
+
+
+def stop_app(signum, frame):
+    """Ctrl+C or docker stop: leave main(), which closes the camera."""
+    sys.exit(0)
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -60,6 +67,8 @@ def main() -> None:
     # BiRefNet runs on follows the grid instead of being static.
     crop_queue = Queue(maxsize=1)
 
+    stop_event = Event()  # tells the camera process to close the camera and end
+
     read_process = Process(
         target=read_camera,
         kwargs={
@@ -70,6 +79,7 @@ def main() -> None:
             "aruco_frame_queue": aruco_frame_queue,
             "aruco_parameters_queue": aruco_parameters_queue,
             "verbose": args.verbose,
+            "stop_event": stop_event,
         },
     )
 
@@ -118,8 +128,20 @@ def main() -> None:
         },
     )
 
-    read_process.start()
-    send_process.start()
-    inference_process.start()
-    aruco_process.start()
-    inference_process.join()
+    processes = [read_process, send_process, inference_process, aruco_process]
+
+    # Only the main process reacts to Ctrl+C: the others must not end before the camera.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    for process in processes:
+        process.start()
+    signal.signal(signal.SIGINT, stop_app)
+    signal.signal(signal.SIGTERM, stop_app)
+
+    try:
+        inference_process.join()
+    finally:
+        # Close the camera first, then end everything.
+        stop_event.set()
+        read_process.join(5)
+        for process in processes:
+            process.kill()

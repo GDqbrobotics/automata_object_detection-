@@ -28,6 +28,9 @@ class TemporalFilter:
             result = frame
         else:
             result = cv2.addWeighted(frame, self.alpha, self.previous_frame, 1 - self.alpha, 0)
+            # 0 means no reading: mixing it with a real depth would give a wrong depth.
+            no_reading = (frame == 0) | (self.previous_frame == 0)
+            np.copyto(result, frame, where=no_reading)
         self.previous_frame = result
         return result
 
@@ -176,7 +179,7 @@ def open_pipeline(width, height):
     return pipeline, config
 
 
-def read_camera(*, frame_queue, parameters_queue, width, height, verbose=False, aruco_frame_queue=None, aruco_parameters_queue=None):
+def read_camera(*, frame_queue, parameters_queue, width, height, verbose=False, aruco_frame_queue=None, aruco_parameters_queue=None, stop_event):
     temporal_filter = TemporalFilter(alpha=0.5)
     align_filter = AlignFilter(align_to_stream=OBStreamType.COLOR_STREAM)
 
@@ -194,7 +197,7 @@ def read_camera(*, frame_queue, parameters_queue, width, height, verbose=False, 
     reset_timeout_s = 5.0
     last_frame_time = time.time()
 
-    while True:
+    while not stop_event.is_set():
         # Wait for frames (timeout 100 ms). If the camera stalls, this can return
         # nothing or raise an error, so we guard it.
         try:
@@ -276,3 +279,6 @@ def read_camera(*, frame_queue, parameters_queue, width, height, verbose=False, 
         if aruco_frame_queue is not None and not aruco_frame_queue.full():
             aruco_frame_queue.put((image, depth[::8, ::8]))
 
+    # Without this the camera can stay blocked until the cable is unplugged.
+    pipeline.stop()
+    print("[CAMERA] Closed")

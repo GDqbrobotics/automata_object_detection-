@@ -3,11 +3,15 @@
 import sys
 sys.path.insert(0, 'src')
 
+import numpy as np
+
 from automata_detection.tracker import ArtifactTracker
 
 
-def detection(x, y, height=None):
-    return {"centroid": (x, y), "contour": None, "segment": None, "height_mm": height}
+def detection(x, y, height=None, half_width=5):
+    # The outline is a rectangle around the center.
+    contour = np.array([[[x - half_width, y - 5]], [[x + half_width, y - 5]], [[x + half_width, y + 5]], [[x - half_width, y + 5]]], dtype=np.int32)
+    return {"centroid": (x, y), "contour": contour, "segment": None, "height_mm": height}
 
 
 def test_stable_id_under_jitter():
@@ -240,14 +244,45 @@ def test_freeze_keeps_pending_candidates():
 
 def test_split_blob_is_not_a_new_track():
     tracker = ArtifactTracker(match_distance_px=20, miss_limit=3)
-    tracker.update([detection(100, 100)])
-    # Two close detections in the same cycle: the second is a split of the same blob.
-    added, _, ids = tracker.update([detection(102, 100), detection(108, 100)])
-    assert added == []
-    assert len(tracker.tracks) == 1
-    assert ids[0] is not None and ids[1] is None
+    tracker.update([detection(100, 100, half_width=12)])
+    # The same fragment seen in two pieces, for some cycles: no new id.
+    for _ in range(3):
+        added, _, ids = tracker.update([detection(94, 100), detection(107, 100)])
+        assert added == []
+        assert len(tracker.tracks) == 1
+        assert sorted(ids, key=str) == [1, None]
+
+    # A split that lasts is real: there are two fragments.
+    added = []
+    for _ in range(3):
+        added += tracker.update([detection(94, 100), detection(107, 100)])[0]
+    assert added == [2]
 
     print("OK: split blob does not spawn a duplicate track")
+
+
+def test_close_fragments_get_their_own_id():
+    # Two small fragments side by side, closer than match_distance_px.
+    tracker = ArtifactTracker(match_distance_px=50, miss_limit=3, confirm_hits=3)
+    for _ in range(3):
+        added, _, _ = tracker.update([detection(100, 100), detection(131, 100)])
+    assert added == [1, 2]
+    for offset in (2, -2, 1):
+        _, _, ids = tracker.update([detection(131 + offset, 100), detection(100 + offset, 100)])
+        assert ids == [2, 1]
+
+    # One is added later, next to a fragment already there.
+    for _ in range(3):
+        added, _, ids = tracker.update([detection(100, 100), detection(131, 100), detection(100, 125)])
+    assert added == [3] and ids == [1, 2, 3]
+
+    # One is picked up: the others keep their id.
+    for _ in range(5):
+        _, _, ids = tracker.update([detection(131, 100), detection(100, 125)])
+        assert ids == [2, 3]
+    assert sorted(tracker.tracks) == [2, 3]
+
+    print("OK: close fragments get their own id")
 
 
 if __name__ == "__main__":
@@ -267,6 +302,7 @@ if __name__ == "__main__":
         test_flat_phantom_rejected_by_height()
         test_freeze_keeps_pending_candidates()
         test_split_blob_is_not_a_new_track()
+        test_close_fragments_get_their_own_id()
         print("\nSUCCESS: all tracker tests passed!")
     except Exception as e:
         print(f"FAILED: {e}")

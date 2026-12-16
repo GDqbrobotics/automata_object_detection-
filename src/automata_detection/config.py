@@ -58,8 +58,9 @@ DEFAULT_TRACKER_CONFIG = TrackerConfig()
 @dataclass(frozen=True)
 class DetectionConfig:
     alpha_threshold: int = 250    # BiRefNet mask pixels with alpha >= this count as object (phantom masks are usually weaker)
-    min_contour_size: int = 200   # contours smaller than this are noise and are ignored
+    min_contour_size: int = 100   # contours smaller than this are noise and are ignored (2 numbers per point: 100 is an outline of 50 px, about 35 mm)
     max_contour_size: int = 4000  # contours bigger than this are ignored (oversized blobs)
+    mat_color_distance: float = 15.0  # color difference from the mat that makes an object (the mat stays below 12, the fragments are above 20)
     max_area_fraction: float = 0.3  # a blob covering more than this fraction of the crop is the bare table (mat removed), not a fragment
 
 

@@ -15,6 +15,7 @@ from .config import (
     DEFAULT_GRID_CONFIG,
     DEFAULT_TRACKER_CONFIG,
 )
+from .mat_color import add_missed_fragments
 from .model import extract_object, load_model
 from .orchestrator_messages import CAPTURING, DETECTING, INITIALIZING, READY, Capture, parse_capture_event, status_message
 from .pose import find_min_segment, segment_to_pose
@@ -29,6 +30,9 @@ from .tracker import ArtifactTracker
 LOCAL_RING_PX = 20
 MIN_HEIGHT_PIXELS = 50
 MIN_VALID_FRACTION = 0.3
+# The depth image is too coarse for blobs with fewer pixels than this (about 2 x 2 cm):
+# a small fragment measures 1-2 mm, like the noise of the mat.
+SMALL_BLOB_PIXELS = 1000
 
 
 def apply_matrix(matrix, x, y):
@@ -119,7 +123,7 @@ def blob_height_local(contour_full: np.ndarray, depth: np.ndarray, coeff_height:
     plane) cancels the table's tilt and most of the depth noise, so even a thin
     fragment measures a small positive height, while a phantom "blob" made of
     mat texture measures about zero. Returns None when there are not enough
-    valid depth pixels to judge (e.g. dark material with no IR return) - in that
+    valid depth pixels to judge (small blob, or dark material with no IR return) - in that
     case the caller must keep the blob, never reject it.
     """
     x, y, w, h = cv2.boundingRect(contour_full)
@@ -141,6 +145,8 @@ def blob_height_local(contour_full: np.ndarray, depth: np.ndarray, coeff_height:
         return values[values > 0]
 
     inside_ys, inside_xs = np.nonzero(mask)
+    if inside_xs.size < SMALL_BLOB_PIXELS:
+        return None
     around_ys, around_xs = np.nonzero(mask == 0)
     inside = valid_depth_values(inside_xs, inside_ys)
     around = valid_depth_values(around_xs, around_ys)
@@ -295,6 +301,10 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
 
         cv_image = np.array(annotated_image.convert("RGBA"))
         cv_image = cv2.cvtColor(cv_image, cv2.COLOR_RGBA2BGRA)
+
+        # Only when the crop is the mat: on the bare table every object has another color.
+        if crop_margin > 0 and not grid_lost:
+            add_missed_fragments(cv_image[:, :, 3], warped)
 
         _, thresholded = cv2.threshold(cv_image[:, :, 3], DEFAULT_DETECTION_CONFIG.alpha_threshold, 255, cv2.THRESH_BINARY_INV)
         contours, _ = cv2.findContours(thresholded, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE)

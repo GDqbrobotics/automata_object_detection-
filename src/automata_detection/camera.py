@@ -21,6 +21,9 @@ class TemporalFilter:
             result = frame
         else:
             result = cv2.addWeighted(frame, self.alpha, self.previous_frame, 1 - self.alpha, 0)
+            # 0 means no reading: mixing it with a real depth would give a wrong depth.
+            no_reading = (frame == 0) | (self.previous_frame == 0)
+            np.copyto(result, frame, where=no_reading)
         self.previous_frame = result
         return result
 
@@ -55,7 +58,7 @@ def convert_depth_to_phys_coord_using_realsense(x: float, y: float, depth: float
     return result[2], -result[0], -result[1]
 
 
-def read_camera(*, frame_queue: Queue, parameters_queue: Queue, width: int, height: int, verbose: bool = False, aruco_frame_queue: Queue = None, aruco_parameters_queue: Queue = None) -> None:
+def read_camera(*, frame_queue: Queue, parameters_queue: Queue, width: int, height: int, verbose: bool = False, aruco_frame_queue: Queue = None, aruco_parameters_queue: Queue = None, stop_event) -> None:
     # aruco_parameters_queue is accepted for a uniform interface with the Orbbec
     # camera but it is not used here: RealSense intrinsics are fixed in config.py.
     pipeline = rs.pipeline()
@@ -91,7 +94,7 @@ def read_camera(*, frame_queue: Queue, parameters_queue: Queue, width: int, heig
     stale_frame_count = 0
     last_color_image = np.array([])
 
-    while True:
+    while not stop_event.is_set():
         try:
             frames = pipeline.wait_for_frames(timeout_ms=5000)
         except RuntimeError:
@@ -137,3 +140,6 @@ def read_camera(*, frame_queue: Queue, parameters_queue: Queue, width: int, heig
         # so one depth pixel every 8 is enough and much lighter to send.
         if aruco_frame_queue is not None and not aruco_frame_queue.full():
             aruco_frame_queue.put((color_image, depth_image[::8, ::8]))
+
+    pipeline.stop()
+    print("[CAMERA] Closed")
