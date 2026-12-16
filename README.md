@@ -12,8 +12,8 @@ For every detected object the pipeline:
    (the natural grasp axis of the fragment),
 4. converts the two endpoints of that segment into **3D physical coordinates**
    using the camera intrinsics,
-5. publishes those coordinates over **MQTT** and writes an annotated
-   `result.png` for inspection.
+5. sends those coordinates over **MQTT** when the orchestrator asks for a
+   capture, and writes an annotated `result.png` for inspection.
 
 Two depth cameras are supported through a common interface:
 
@@ -24,22 +24,26 @@ Two depth cameras are supported through a common interface:
 
 ## Architecture
 
-The application runs three processes that communicate through
+The application runs four processes that communicate through
 `multiprocessing.Queue` objects:
 
 ```
-                 frame_queue            send_queue
+                 frame_queue            send_queue (status, results)
   [ CAMERA ] ──────────────▶ [ INFERENCE ] ──────────▶ [ MQTT ]
-      │                            ▲
-      │      parameters_queue      │
-      └────────────────────────────┘   (Orbbec intrinsics, sent once)
+      │                         ▲  │  ▲ ◀────────────────┘
+      │     parameters_queue    │  │  │   event_queue (capture events)
+      ├─────────────────────────┘  │  │
+      │                            │  │ crop_queue
+      │  aruco_frame_queue         ▼  │
+      └────────────────────────▶ [ ARUCO ]   objects_queue, result_frame_queue
 ```
 
 | Process | Module | Responsibility |
 |---------|--------|----------------|
 | Camera | `camera.py` (RealSense) / `camera_orbbec.py` (Orbbec) | Capture RGB + depth, align the streams, apply a temporal filter, push frames into `frame_queue`. |
 | Inference | `inference.py` + `model.py` + `pose.py` | Crop the region of interest, run BiRefNet, find contours, compute grasp segments, convert to 3D, write `result.png`. |
-| MQTT | `mqtt.py` | Read pose messages from `send_queue` and publish them as JSON to the configured topic. |
+| ArUco | `aruco.py` | Find the grid, send the crop to the inference, compute the occupied cells, serve the web page. |
+| MQTT | `mqtt.py` + `orchestrator_messages.py` | Receive the orchestrator events, publish the state and the results. |
 
 `frame_queue` and `parameters_queue` have `maxsize=1`, so the inference stage
 always works on the most recent frame (older frames are dropped instead of
@@ -59,7 +63,10 @@ src/automata_detection/
 ├── model.py                    BiRefNet loading and segmentation.
 ├── inference.py                Contour extraction and result generation.
 ├── pose.py                     Grasp-segment geometry and pixel→3D conversion.
-└── mqtt.py                     MQTT publisher.
+├── tracker.py                  Stable identity of the artifacts across cycles.
+├── aruco.py                    Grid detection, occupied cells, web page, daily records.
+├── orchestrator_messages.py    Messages exchanged with the orchestrator.
+└── mqtt.py                     MQTT client.
 BiRefNet/                       Git submodule with the segmentation model.
 mqtt/                           Bundled Mosquitto broker config and credentials.
 Dockerfile / Dockerfile.orbbec  Container images for each camera.
@@ -173,14 +180,13 @@ python3 object_extraction.py \
     --stream-width 1280 --stream-height 720 \
     --mqtt-host 192.168.1.50 --mqtt-port 1883 \
     --mqtt-user mqtt --mqtt-password secret \
-    --mqtt-send-topic test_coordinate \
     --verbose
 ```
 
 While running, the app continuously overwrites `result.png` in the working
 directory with the annotated frame (contours, centroids, grasp segment, and a
-timestamp) and publishes one MQTT message per processed frame that contains at
-least one valid object.
+timestamp). The coordinates are sent over MQTT only when the orchestrator asks
+for them (see [Orchestrator interface](#orchestrator-interface)).
 
 ---
 
@@ -197,7 +203,10 @@ All options have defaults, so the app can be launched with no arguments.
 | `--mqtt-port PORT` | `1883` | MQTT broker port. |
 | `--mqtt-user USER` | `mqtt` | MQTT username. |
 | `--mqtt-password PASS` | (set in code) | MQTT password. |
-| `--mqtt-send-topic TOPIC` | `test_coordinate` | Topic the pose messages are published to. |
+| `--mqtt-status-topic TOPIC` | `automata/subsystem/vision/status` | Topic the state is published to. |
+| `--mqtt-results-topic TOPIC` | `automata/subsystem/vision/response` | Topic the capture results are published to. |
+| `--mqtt-command-topic TOPIC` | `automata/subsystem/vision/event` | Topic the orchestrator events are read from. |
+| `--capture-frames N` | `10` | Consecutive inference cycles with a clear view needed by a capture. |
 | `--inference-sleep SEC` | `0.01` | Sleep between inference iterations (and when the frame queue is empty). |
 | `--verbose` | off | Print detailed `[CAMERA]` / `[INFERENCE]` / `[MQTT]` debug output. |
 
@@ -253,8 +262,7 @@ Other tunables in `config.py` (not CLI flags):
   `miss_limit` (default `15`, consecutive cycles an artifact can go undetected
   before it is dropped), `reacquire_window_s` (default `20.0`, how long a
   dropped artifact can still get its old id back if it reappears at the same
-  spot), `heartbeat_s` (default `5.0`, how often the full artifact list is
-  republished even with no changes). See below.
+  spot). See below.
 
 Tunables that still live in the code:
 
@@ -293,7 +301,8 @@ re-detected:
   moved more than `CROP_CHANGE_PX`), the fragments moved with the mat, so every
   stored pose is dropped and re-estimated at the new position — the ids and
   colors are kept. Grid re-detection jitter below that threshold still never
-  touches the poses.
+  touches the poses. The other exception is a capture of the orchestrator,
+  which measures every visible fragment again.
 - If a fragment is not detected for more than `miss_limit` consecutive cycles,
   its track is removed. If a detection then reappears **at the same spot** within
   `reacquire_window_s` seconds (a fragment whose segmentation flickered on and
@@ -309,10 +318,10 @@ re-detected:
   itself does not occupy grid cells or get published over MQTT.
 - Physically moving a fragment is handled as remove-then-add: the old id expires
   after `miss_limit` cycles while the new position appears immediately under a
-  new id, so both can briefly coexist in the published list during a move.
+  new id, so both can briefly coexist on the web page during a move.
 - When **no ArUco marker is visible** for `GRID_LOST_FRAMES` consecutive frames
   (the whole mat was taken off the table), the tracker is **reset**: every id is
-  forgotten (an empty artifact list is published) and the next batch of
+  forgotten and the next batch of
   fragments starts again from id 1. The reset only fires once the table is
   really empty and not occluded, so a hand or the robot arm briefly covering
   all the markers can never wipe the ids of fragments still on the mat. Leave
@@ -347,43 +356,63 @@ even if the app is stopped with the mat still on the table. The file survives
 app restarts (the counters are reloaded from it); it only restarts from zero
 with the **Clear daily log** button on the web page.
 
-### Published message format
+---
 
-The inference stage publishes the full list of currently tracked artifacts (that
-have a valid pose) to `--mqtt-send-topic` as a JSON string, **only when the list
-actually changes** (an artifact was added, removed, or just got its first valid
-pose) plus a periodic heartbeat (`TrackerConfig.heartbeat_s`, default every 5s)
-so a consumer that missed a message stays in sync:
+## Orchestrator interface
+
+The app is the **vision** subsystem of AUTOMATA: it waits for an event of the
+orchestrator, measures the artifacts and answers, all over MQTT (JSON, QoS 1).
+
+| Topic | Direction | Message |
+|---|---|---|
+| `automata/subsystem/vision/event` | orchestrator → vision | `{"event": "capture"}` (every artifact) or `{"event": "capture", "object_id": "1797413161001"}` (only that one) |
+| `automata/subsystem/vision/status` | vision → orchestrator | `{"state": "ready"}`, sent when the state changes |
+| `automata/subsystem/vision/response` | vision → orchestrator | the results, see below |
+
+**States**
+
+| `state` | Meaning |
+|---|---|
+| `initializing` | loading the model, waiting for the camera |
+| `ready` | waiting for an event; events received in any other state are ignored |
+| `detecting` | capture of every artifact: waiting for a clear view of the table |
+| `capturing` | measuring the artifacts |
+
+**Results.** A capture of every artifact sends one `objects_detected` message,
+then one `object_points` message per artifact. A capture with an `object_id`
+sends only its `object_points`. The state goes back to `ready` after the last one.
 
 ```json
-[
-  {
-    "object_number": 1,
-    "x_1": 0.123, "y_1": -0.045, "z_1": 0.512,
-    "x_2": 0.130, "y_2": -0.060, "z_2": 0.515
-  }
-]
+{"type": "objects_detected", "objects": ["1797413161001", "1797413161002"], "count": 2}
+{"type": "object_points", "object_id": "1797413161001", "points": [[0.172, 0.011, 0.700], [0.172, -0.013, 0.700]]}
 ```
 
-`object_number` is the artifact's **persistent tracking id** (not a per-frame
-index). Coordinates are in the camera's physical units (meters for RealSense,
-millimeters for Orbbec, following each SDK's deprojection). An artifact whose
-depth reads as `0` at either grasp-segment endpoint is kept as a track but left
-out of the published list until a valid reading is obtained. When the last
-artifact is removed, an **empty list `[]` is published** — this is how a
-consumer knows the table was cleared.
-
----
+- `points` are the two ends of the grasp segment, in **meters**, in the camera frame.
+- `object_id` never repeats, not even after a new mat or a restart. It stays the
+  same as long as the artifact is tracked. It is **not** the small id shown on
+  the web page, which restarts from 1 with every mat.
+- The poses are measured again during the capture, so they are the current ones.
+- A capture needs `--capture-frames` consecutive inference cycles with a clear
+  view (default 10). A hand or the robot arm over the table restarts the count;
+  after 10 times that number of cycles the capture is abandoned.
+- When nothing is found (empty table, unknown `object_id`, capture abandoned)
+  the state goes back to `ready` without any result.
+- Send the events **without the retain flag**: retained events are ignored.
 
 ## MQTT configuration
 
 ### Connection options
 
-The broker is configured with the `--mqtt-*` flags listed above
-(`--mqtt-host`, `--mqtt-port`, `--mqtt-user`, `--mqtt-password`,
-`--mqtt-send-topic`). The client connects on startup and publishes continuously.
-See [Artifact tracking](#artifact-tracking) above for when a message is actually
-sent and what it contains.
+The broker is configured with the `--mqtt-*` flags listed above. If it is not
+reachable the client keeps retrying in the background. The messages are
+described in [Orchestrator interface](#orchestrator-interface).
+
+With Docker the broker is chosen with the `MQTT_HOST` variable (default: this
+PC). To use the broker of the cell, start only the app, without the bundled broker:
+
+```bash
+MQTT_HOST=192.168.5.21 docker compose -f docker-compose.orbbec.yml up automata-cv
+```
 
 ### Bundled Mosquitto broker
 
@@ -458,7 +487,7 @@ file also reserves one NVIDIA GPU for the container.
   Shows the detected contours, centroids, and the grasp segment with its
   endpoints, each artifact drawn in its stable color with its id.
 - **`aruco_result.png`** — the grid view snapshot, written every few seconds.
-- **MQTT messages** — published to `--mqtt-send-topic` as described above.
+- **MQTT messages** — state and capture results, see [Orchestrator interface](#orchestrator-interface).
 
 ---
 

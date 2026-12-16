@@ -48,7 +48,6 @@ DEFAULT_GRID_CONFIG = GridConfig()
 class TrackerConfig:
     match_distance_px: float = 50.0  # max centroid movement (pixels) between cycles to still count as the same artifact
     miss_limit: int = 15             # consecutive inference cycles an artifact can go undetected before it is removed
-    heartbeat_s: float = 5.0         # republish the full artifact list at least this often, even with no changes
     reacquire_window_s: float = 20.0  # a removed artifact can get its old id back if a detection reappears at the same spot within this time
     confirm_hits: int = 3            # consecutive detections a new artifact needs before it gets an id (kills one-cycle BiRefNet phantoms)
 

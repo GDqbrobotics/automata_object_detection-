@@ -7,6 +7,9 @@ class Track:
 
     def __init__(self, track_id: int, centroid: Tuple[int, int], contour, segment: Dict[str, Tuple[int, int]]) -> None:
         self.id = track_id
+        # Id sent to the orchestrator. The track id restarts from 1 with every mat,
+        # this one never repeats (digits only: seconds since 1970 + track id).
+        self.object_id = "%d%03d" % (time.time(), track_id)
         self.centroid = centroid
         self.contour = contour
         self.segment = segment  # full-frame grasp segment endpoints, kept to (re)estimate the pose

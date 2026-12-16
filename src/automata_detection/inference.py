@@ -16,6 +16,7 @@ from .config import (
     DEFAULT_TRACKER_CONFIG,
 )
 from .model import extract_object, load_model
+from .orchestrator_messages import CAPTURING, DETECTING, INITIALIZING, READY, Capture, parse_capture_event, status_message
 from .pose import find_min_segment, segment_to_pose
 from .tracker import ArtifactTracker
 
@@ -151,7 +152,11 @@ def blob_height_local(contour_full: np.ndarray, depth: np.ndarray, coeff_height:
     return float(np.median(around)) - float(np.median(inside))
 
 
-def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: Queue, objects_queue: Queue = None, crop_queue: Queue = None, result_frame_queue: Queue = None, verbose: bool = False, sleep: float = 0.0, depth_height: int = 720, depth_width: int = 1280, camera_type: str = "realsense") -> None:
+def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: Queue, event_queue: Queue, capture_frames: int = 10, objects_queue: Queue = None, crop_queue: Queue = None, result_frame_queue: Queue = None, verbose: bool = False, sleep: float = 0.0, depth_height: int = 720, depth_width: int = 1280, camera_type: str = "realsense") -> None:
+    state = INITIALIZING  # state sent to the orchestrator
+    capture = None        # capture in progress, requested by the orchestrator
+    send_queue.put(("status", status_message(state)))
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = load_model(device=device)
 
@@ -177,7 +182,6 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
         confirm_hits=DEFAULT_TRACKER_CONFIG.confirm_hits,
         min_height_mm=DEFAULT_DEPTH_FILTER_CONFIG.min_artifact_height_mm,
     )
-    last_publish_time = time.time()
 
     depth_intrinsics = None
     extrinsic = None
@@ -210,6 +214,25 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
             color_width = parameters.color_width
             color_height = parameters.color_height
 
+        # Events of the orchestrator: accepted only when ready.
+        while not event_queue.empty():
+            is_capture, detail = parse_capture_event(event_queue.get())
+            if not is_capture:
+                print("[INFERENCE] Event ignored:", detail)
+            elif state != READY:
+                print("[INFERENCE] Capture ignored, current state:", state)
+            else:
+                print("[INFERENCE] Capture requested:", detail if detail else "all artifacts")
+                capture = Capture(detail, capture_frames)
+                state = DETECTING if detail is None else CAPTURING
+                send_queue.put(("status", status_message(state)))
+
+        # Ready when the model is loaded and the camera gives frames (and intrinsics).
+        if state == INITIALIZING and (camera_type != "orbbec" or depth_intrinsics is not None):
+            state = READY
+            send_queue.put(("status", status_message(state)))
+            print("[INFERENCE] Ready, waiting for capture events")
+
         # Follow the grid: the ArUco node sends a rectified crop (matrix + size)
         # whenever the grid really moves. It sends {"grid_lost": True} instead
         # when no marker has been visible for a while (the mat was removed):
@@ -217,6 +240,9 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
         # current crop is kept as-is until the grid comes back.
         if crop_queue is not None and not crop_queue.empty():
             crop = crop_queue.get()
+            # The mat moved or was removed: a capture in progress starts again.
+            if capture is not None:
+                capture.restart()
             if crop.get("grid_lost"):
                 grid_lost = True
                 reset_pending = True
@@ -356,19 +382,11 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
             print("[INFERENCE] Scene occluded:", occluded)
         scene_occluded = occluded
 
-        # Match detections to already tracked artifacts (or create new ones / drop
-        # one missing for too long). Matched artifacts keep their pose untouched:
-        # re-detecting the grid or re-running BiRefNet must never move an artifact
-        # that has already been placed. While the scene is occluded the misses are
-        # frozen, so a covered artifact never expires during a pick/place.
-        before_ids = {track_id for track_id, track in tracker.tracks.items() if track.pose_valid}
-
         # Pending tracker reset (the ArUco grid disappeared = mat removed): do
         # it only when the table is really empty and not occluded, so a robot
         # arm that briefly covers all the markers can never wipe live ids. If
         # the grid comes back while the pieces are still detected, it was a
-        # false alarm and the reset is cancelled. Done after the before_ids
-        # snapshot, so the emptied artifact list is published this same cycle.
+        # false alarm and the reset is cancelled.
         if reset_pending:
             if not grid_lost and len(detections) > 0:
                 reset_pending = False
@@ -379,6 +397,11 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
                 reset_pending = False
                 print("[INFERENCE] Mat removed - tracker reset, ids restart from 1")
 
+        # Match detections to already tracked artifacts (or create new ones / drop
+        # one missing for too long). Matched artifacts keep their pose untouched:
+        # re-detecting the grid or re-running BiRefNet must never move an artifact
+        # that has already been placed. While the scene is occluded the misses are
+        # frozen, so a covered artifact never expires during a pick/place.
         added_ids, removed_ids, detection_track_ids = tracker.update(detections, freeze_misses=occluded)
         if verbose and (added_ids or removed_ids):
             print("[INFERENCE] Tracks added:", added_ids, "removed:", removed_ids)
@@ -388,11 +411,15 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
         # or one whose pose was dropped because the mat moved). Only for
         # artifacts actually seen this cycle: a missed artifact's stored
         # segment is stale, estimating from it would give the old position.
+        # During a capture every seen artifact is measured again, so the
+        # orchestrator gets where it is now and not where it was first placed.
         seen_ids = set(track_id for track_id in detection_track_ids if track_id is not None)
+        measuring = capture is not None and not occluded
+        measured_poses = {}  # object_id -> pose measured in this cycle for the capture
         for track_id, track in tracker.tracks.items():
-            if track.pose_valid:
-                continue
             if track_id not in seen_ids:
+                continue
+            if track.pose_valid and not measuring:
                 continue
             pose = segment_to_pose(
                 track.segment, filtered_depth, coeff_height, coeff_width,
@@ -401,6 +428,8 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
             if pose is not None:
                 track.pose = pose
                 track.pose_valid = True
+                if measuring:
+                    measured_poses[track.object_id] = pose
 
         # Draw each of this cycle's detections with its artifact's stable color and id.
         for detection, track_id in zip(detections, detection_track_ids):
@@ -427,20 +456,25 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
                 for track_id, track in tracker.tracks.items()
             ])
 
-        # Publish the full artifact list only when something actually changed (an
-        # artifact appeared, disappeared, or got its pose for the first time), plus
-        # a periodic heartbeat so a consumer that missed a message stays in sync.
-        after_ids = {track_id for track_id, track in tracker.tracks.items() if track.pose_valid}
-        now = time.time()
-        changed = before_ids != after_ids
-        heartbeat_due = now - last_publish_time >= DEFAULT_TRACKER_CONFIG.heartbeat_s
-        if changed or heartbeat_due:
-            message = [
-                {"object_number": track_id, **tracker.tracks[track_id].pose}
-                for track_id in sorted(after_ids)
-            ]
-            send_queue.put(message)
-            last_publish_time = now
+        # Capture in progress: when enough clear cycles were collected, send the
+        # results to the orchestrator and go back to ready.
+        if capture is not None:
+            capture.add_cycle(occluded, measured_poses)
+            if state == DETECTING and not occluded:
+                state = CAPTURING
+                send_queue.put(("status", status_message(state)))
+
+            if capture.is_complete() or capture.is_expired():
+                if capture.is_complete():
+                    messages = capture.result_messages()
+                    for message in messages:
+                        send_queue.put(("response", message))
+                    print("[INFERENCE] Capture done, %d messages sent" % len(messages))
+                else:
+                    print("[INFERENCE] Capture abandoned: the view of the table is never clear")
+                capture = None
+                state = READY
+                send_queue.put(("status", status_message(state)))
 
         cv2.imwrite("result.png", cv_image)
 

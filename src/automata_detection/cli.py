@@ -3,7 +3,7 @@ from multiprocessing import Process, Queue
 
 from .aruco import start_aruco
 from .inference import start_inference
-from .mqtt import mqtt_send
+from .mqtt import mqtt_node
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -16,7 +16,10 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--mqtt-port", type=int, default=1883, help="MQTT broker port")
     parser.add_argument("--mqtt-user", type=str, default="mqtt", help="MQTT username")
     parser.add_argument("--mqtt-password", type=str, default="Vn370gi@lo#T", help="MQTT password")
-    parser.add_argument("--mqtt-send-topic", type=str, default="test_coordinate", help="MQTT topic for events")
+    parser.add_argument("--mqtt-status-topic", type=str, default="automata/subsystem/vision/status", help="MQTT topic for status updates")
+    parser.add_argument("--mqtt-results-topic", type=str, default="automata/subsystem/vision/response", help="MQTT topic for capture results")
+    parser.add_argument("--mqtt-command-topic", type=str, default="automata/subsystem/vision/event", help="MQTT topic for the orchestrator events")
+    parser.add_argument("--capture-frames", type=int, default=10, help="Consecutive inference cycles with a clear view needed by a capture")
     parser.add_argument("--inference-sleep", type=float, default=0.01, help="Sleep time between inference iterations")
     parser.add_argument("--verbose", action="store_true", help="Print detailed debug information")
 
@@ -41,7 +44,8 @@ def main() -> None:
 
     frame_queue = Queue(maxsize=1)
     parameters_queue = Queue(maxsize=1)
-    send_queue = Queue()
+    send_queue = Queue()   # (kind, message) from inference to MQTT
+    event_queue = Queue()  # orchestrator events from MQTT to inference
 
     # Queues that feed the ArUco node (so it does not steal frames/intrinsics
     # from the inference process, which has its own queues).
@@ -74,12 +78,15 @@ def main() -> None:
     )
 
     send_process = Process(
-        target=mqtt_send,
+        target=mqtt_node,
         kwargs={
-            "topic": args.mqtt_send_topic,
             "host": args.mqtt_host,
             "port": args.mqtt_port,
+            "status_topic": args.mqtt_status_topic,
+            "results_topic": args.mqtt_results_topic,
+            "command_topic": args.mqtt_command_topic,
             "send_queue": send_queue,
+            "event_queue": event_queue,
             "username": args.mqtt_user,
             "password": args.mqtt_password,
             "verbose": args.verbose,
@@ -92,6 +99,8 @@ def main() -> None:
             "frame_queue": frame_queue,
             "parameters_queue": parameters_queue,
             "send_queue": send_queue,
+            "event_queue": event_queue,
+            "capture_frames": args.capture_frames,
             "objects_queue": objects_queue,
             "crop_queue": crop_queue,
             "result_frame_queue": result_frame_queue,
