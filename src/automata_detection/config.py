@@ -38,7 +38,7 @@ class GridConfig:
     n_rows: int = 6               # number of rows (cells along Y, labels A..F)
     cell_size_mm: float = 50.0    # size of each square cell in millimeters
     occupancy_threshold: float = 0.05  # a cell counts as occupied if a fragment covers at least this fraction of it (0..1)
-    coverage_samples: int = 5     # NxN sample points per cell used to estimate the covered fraction
+    coverage_samples: int = 20    # NxN sample points per cell used to estimate the covered fraction
 
 
 DEFAULT_GRID_CONFIG = GridConfig()

@@ -8,18 +8,11 @@ import cv2
 import numpy as np
 
 from .config import ARTIFACT_COLORS, DEFAULT_ARUCO_CONFIG, DEFAULT_GRID_CONFIG
+from .grid import GridFilter, find_grid_corners, grid_to_pixel, largest_distance
 
 # --- Settings (easy to change) ---
 STREAM_PORT = 8090            # open http://localhost:8090 in a browser to watch the video
 SNAPSHOT_INTERVAL_S = 5.0     # save aruco_result.png every few seconds
-SMOOTHING = 0.1               # 0..1: higher follows the markers faster, lower is smoother
-JUMP_LIMIT = 40               # pixels: ignore a new grid that jumps more than this (likely a glitch)
-MAX_SKIPPED = 15              # accept the new grid anyway after this many ignored frames (a real move)
-# Distance from the real grid edge to the marker center, measured with a ruler (in mm).
-# MARGIN_X is the left/right distance, MARGIN_Y is the top/bottom distance.
-# Increase a value if the red grid is too big on that axis, decrease if too small.
-MARGIN_X_MM = 15
-MARGIN_Y_MM = 15
 # Color of the row/column labels drawn on the grid border (BGR, red like the grid).
 LABEL_COLOR = (0, 0, 255)
 # Strongest transparency used to color a fully covered cell (0..1). A cell that is
@@ -30,13 +23,16 @@ MAX_ALPHA = 0.6
 CROP_MARGIN_PX = 40
 # Send a new crop only when a grid corner moved more than this (pixels), so the
 # crop does not wobble at every smoothing tick and make the segmentation flicker.
-CROP_CHANGE_PX = 15
+CROP_CHANGE_PX = 6
 # After this many consecutive frames with no ArUco marker at all, the mat is
 # considered removed: the grid is forgotten and the inference node is told, so
 # it can reset the artifact ids for the next batch. At ~15 fps this is a few
 # seconds - long enough that the robot arm briefly covering the markers can
 # never trigger it.
 GRID_LOST_FRAMES = 45
+# After the mat moved, keep computing the cells again for this long: the outlines
+# come from the inference node a little later than the grid.
+SETTLE_S = 2.0
 # The latest images (already encoded as JPEG) that the live streams send to the
 # browser: one for the ArUco grid view, one for the inference view.
 latest_jpeg = {"aruco": None, "inference": None}
@@ -368,135 +364,19 @@ def save_image(image, path): #Save the image to disk safely (write a temp file, 
     os.replace(temp_path, path)
 
 
-def marker_center(marker):#Return the center (x, y) of one marker (the average of its 4 corners).
-    points = marker[0]  # the 4 corner points of the marker
-    x = (points[0][0] + points[1][0] + points[2][0] + points[3][0]) / 4.0
-    y = (points[0][1] + points[1][1] + points[2][1] + points[3][1]) / 4.0
-    return x, y
-
-
-def corner_role(center_x, center_y, middle_x, middle_y): #Tell which corner a marker is, by comparing it to the middle of all markers.
-    if center_x < middle_x and center_y < middle_y:
-        return "TL"  # top-left
-    if center_x >= middle_x and center_y < middle_y:
-        return "TR"  # top-right
-    if center_x >= middle_x and center_y >= middle_y:
-        return "BR"  # bottom-right
-    return "BL"      # bottom-left
-
-
-def find_grid_corners(markers):
-    """Find the grid corners from the detected markers.
-
-    For each corner we use the AVERAGE center of the markers placed there. The
-    center is much steadier than a single corner point, so the overlay shakes
-    less. Several markers on the same corner (a small board) are averaged together.
-
-    Returns a dictionary like {"TL": point, "TR": point, "BL": point}.
-    """
-    # Step 1: find the middle point of all the markers.
-    sum_x = 0.0
-    sum_y = 0.0
-    for marker in markers:
-        center_x, center_y = marker_center(marker)
-        sum_x += center_x
-        sum_y += center_y
-    middle_x = sum_x / len(markers)
-    middle_y = sum_y / len(markers)
-
-    # Step 2: group the marker centers by corner and average them.
-    totals = {}  # role -> [sum_x, sum_y, count]
-    for marker in markers:
-        center_x, center_y = marker_center(marker)
-        role = corner_role(center_x, center_y, middle_x, middle_y)
-        if role not in totals:
-            totals[role] = [0.0, 0.0, 0]
-        totals[role][0] += center_x
-        totals[role][1] += center_y
-        totals[role][2] += 1
-
-    corners = {}
-    for role in totals:
-        total_x, total_y, count = totals[role]
-        corners[role] = np.array([total_x / count, total_y / count], dtype=np.float32)
-    return corners
-
-
-def smooth_corners(old_corners, new_corners): #Move the old corners a little toward the new ones, to reduce shaking.
-    for role in new_corners:
-        old_corners[role] = SMOOTHING * new_corners[role] + (1 - SMOOTHING) * old_corners[role]
-    return old_corners
-
-
-def grid_movement(old_corners, new_corners): #Return the largest distance a corner moved between two grids (in pixels).
-    largest = 0.0
-    for role in new_corners:
-        dx = new_corners[role][0] - old_corners[role][0]
-        dy = new_corners[role][1] - old_corners[role][1]
-        distance = (dx * dx + dy * dy) ** 0.5
-        if distance > largest:
-            largest = distance
-    return largest
-
-
-def role_grid_coord(role, n_cols, n_rows):
-    """Return the grid coordinate (in cells) of a marker center for a given corner.
-
-    The markers sit outside the grid, so their coordinates are negative or
-    larger than the grid size by the margins.
-    """
-    margin_x = MARGIN_X_MM / DEFAULT_GRID_CONFIG.cell_size_mm
-    margin_y = MARGIN_Y_MM / DEFAULT_GRID_CONFIG.cell_size_mm
-    if role == "TL":
-        return -margin_x, -margin_y
-    if role == "TR":
-        return n_cols + margin_x, -margin_y
-    if role == "BR":
-        return n_cols + margin_x, n_rows + margin_y
-    return -margin_x, n_rows + margin_y  # "BL"
-
-
-def apply_affine(transform, x, y):
-    """Apply a 2x3 affine transform to a point and return integer pixels."""
-    px = transform[0][0] * x + transform[0][1] * y + transform[0][2]
-    py = transform[1][0] * x + transform[1][1] * y + transform[1][2]
-    return int(px), int(py)
-
-
-def grid_to_image_transform(corners, n_cols, n_rows):
-    """Build the affine transform that maps grid-cell coordinates to image pixels.
-
-    Uses the 3 known marker positions. Returns a 2x3 transform, or None if we do
-    not have exactly 3 corners yet.
-    """
-    if corners is None or len(corners) != 3:
-        return None
-    # Build 3 matching points: grid coordinate -> marker center in the image.
-    grid_points = []
-    image_points = []
-    for role in corners:
-        grid_x, grid_y = role_grid_coord(role, n_cols, n_rows)
-        grid_points.append([grid_x, grid_y])
-        image_points.append([corners[role][0], corners[role][1]])
-
-    grid_points = np.array(grid_points, dtype=np.float32)
-    image_points = np.array(image_points, dtype=np.float32)
-    return cv2.getAffineTransform(grid_points, image_points)
-
-
 def draw_grid(image, transform, n_cols, n_rows):
     """Draw the n_cols x n_rows grid lines using the grid->image transform."""
     # Vertical lines (one per column boundary).
     for c in range(n_cols + 1):
-        point1 = apply_affine(transform, c, 0)
-        point2 = apply_affine(transform, c, n_rows)
-        cv2.line(image, point1, point2, (0, 0, 255), 1)
+        point1 = grid_to_pixel(transform, c, 0)
+        point2 = grid_to_pixel(transform, c, n_rows)
+        cv2.line(image, point1, point2, (0, 0, 255), 1, cv2.LINE_AA)
 
     # Horizontal lines (one per row boundary).
     for r in range(n_rows + 1):
-        point1 = apply_affine(transform, 0, r)
-        point2 = apply_affine(transform, n_cols, r)
-        cv2.line(image, point1, point2, (0, 0, 255), 1)
+        point1 = grid_to_pixel(transform, 0, r)
+        point2 = grid_to_pixel(transform, n_cols, r)
+        cv2.line(image, point1, point2, (0, 0, 255), 1, cv2.LINE_AA)
 
 
 def draw_labels(image, transform, n_cols, n_rows):
@@ -505,83 +385,46 @@ def draw_labels(image, transform, n_cols, n_rows):
     """
     # Column numbers along the top border.
     for c in range(1, n_cols + 1):
-        px, py = apply_affine(transform, c - 0.5, -0.4)
+        px, py = grid_to_pixel(transform, c - 0.5, -0.4)
         cv2.putText(image, str(c), (px - 6, py), cv2.FONT_HERSHEY_SIMPLEX, 0.5, LABEL_COLOR, 1, cv2.LINE_AA)
 
     # Row letters along the left border.
     for r in range(1, n_rows + 1):
         letter = chr(ord("A") + r - 1)
-        px, py = apply_affine(transform, -0.5, r - 0.5)
+        px, py = grid_to_pixel(transform, -0.5, r - 0.5)
         cv2.putText(image, letter, (px - 6, py + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, LABEL_COLOR, 1, cv2.LINE_AA)
 
 
-def grid_corners_px(transform, n_cols, n_rows):
-    """Return the 4 grid corners in image pixels: TL, TR, BR, BL."""
-    return [
-        apply_affine(transform, 0, 0),
-        apply_affine(transform, n_cols, 0),
-        apply_affine(transform, n_cols, n_rows),
-        apply_affine(transform, 0, n_rows),
-    ]
-
-
-def build_crop_message(transform, n_cols, n_rows):
+def build_crop_message(corners, n_cols, n_rows):
     """Build the rectified-crop message for the inference node.
 
     The crop is a straightened image of the grid only (plus CROP_MARGIN_PX on
-    every side), whatever the grid's rotation in the camera image. This way the
-    inference node never sees the table around the mat or the marker sheets —
-    with a plain bounding-box crop, a tilted grid let big background wedges into
-    the corners and BiRefNet segmented those instead of the fragments.
+    every side), whatever the rotation and the tilt of the mat. This way the
+    inference node never sees the table around the mat, which BiRefNet could
+    segment instead of the fragments.
 
-    The message carries the affine matrix that maps CROP pixels back to
-    FULL-FRAME pixels, so the inference node can both warp the frame and convert
-    its results back. Returns None if the grid is degenerate (glitch).
+    The message carries the 3x3 matrix that maps CROP pixels back to FULL-FRAME
+    pixels, so the inference node can both warp the frame and convert its results
+    back. Returns None if the grid is degenerate (glitch).
     """
-    # Size of one grid cell in image pixels (kept, so the crop has ~native
-    # resolution). The transform columns are the image-space vectors of one
-    # grid step along x and along y.
-    size_x = (transform[0][0] ** 2 + transform[1][0] ** 2) ** 0.5
-    size_y = (transform[0][1] ** 2 + transform[1][1] ** 2) ** 0.5
-    cell_px = (size_x + size_y) / 2.0
+    top_left, top_right, bottom_right, bottom_left = corners
+    # Size of one cell in image pixels, so the crop keeps the native resolution.
+    grid_width = (np.linalg.norm(top_right - top_left) + np.linalg.norm(bottom_right - bottom_left)) / 2
+    grid_height = (np.linalg.norm(bottom_left - top_left) + np.linalg.norm(bottom_right - top_right)) / 2
+    cell_px = (grid_width / n_cols + grid_height / n_rows) / 2
     if cell_px < 10:
         return None
 
-    grid_w = int(round(n_cols * cell_px))
-    grid_h = int(round(n_rows * cell_px))
     margin = CROP_MARGIN_PX
-
-    # 3 matching points, crop pixels -> full-frame pixels (3 grid corners).
-    crop_points = np.array([
-        [margin, margin],
-        [margin + grid_w, margin],
-        [margin, margin + grid_h],
-    ], dtype=np.float32)
-    image_points = np.array([
-        apply_affine(transform, 0, 0),
-        apply_affine(transform, n_cols, 0),
-        apply_affine(transform, 0, n_rows),
-    ], dtype=np.float32)
-    matrix = cv2.getAffineTransform(crop_points, image_points)
-
+    right = margin + int(round(n_cols * cell_px))
+    bottom = margin + int(round(n_rows * cell_px))
+    crop_corners = np.array([[margin, margin], [right, margin], [right, bottom], [margin, bottom]], dtype=np.float32)
     return {
-        "matrix": matrix,
-        "width": grid_w + 2 * margin,
-        "height": grid_h + 2 * margin,
+        "matrix": cv2.getPerspectiveTransform(crop_corners, corners),
+        "width": right + margin,
+        "height": bottom + margin,
         "margin": margin,
     }
-
-
-def grid_corners_moved(old_corners, new_corners):
-    """True when any grid corner moved more than CROP_CHANGE_PX pixels."""
-    if old_corners is None:
-        return True
-    for old, new in zip(old_corners, new_corners):
-        dx = new[0] - old[0]
-        dy = new[1] - old[1]
-        if (dx * dx + dy * dy) ** 0.5 > CROP_CHANGE_PX:
-            return True
-    return False
 
 
 def cell_name(col, row):
@@ -590,33 +433,21 @@ def cell_name(col, row):
     return "%s%d" % (letter, col)
 
 
-def cell_coverage(transform, contour, col, row, samples):
-    """Return the fraction (0..1) of cell (col, row) covered by the fragment.
-
-    We sample a samples x samples grid of points inside the cell, map them to
-    image pixels and count how many fall inside the fragment outline.
-    """
-    inside = 0
-    total = 0
-    for i in range(samples):
-        for j in range(samples):
-            # A point inside the cell, in grid coordinates. Cell (col, row) spans
-            # the grid square [col-1, col] x [row-1, row].
-            grid_x = (col - 1) + (i + 0.5) / samples
-            grid_y = (row - 1) + (j + 0.5) / samples
-            px, py = apply_affine(transform, grid_x, grid_y)
-            if cv2.pointPolygonTest(contour, (px, py), False) >= 0:
-                inside += 1
-            total += 1
-    return inside / total
-
-
 def fragment_cells(transform, contour, n_cols, n_rows, threshold, samples):
-    """Return a dict {(col, row): coverage} for the cells this fragment occupies."""
+    """Return a dict {(col, row): coverage} for the cells this fragment occupies.
+
+    The outline is drawn on a small image of the grid, with samples x samples
+    pixels per cell: the coverage (0..1) is the filled part of each cell.
+    """
+    outline = cv2.perspectiveTransform(contour.astype(np.float32), np.linalg.inv(transform))
+    mask = np.zeros((n_rows * samples, n_cols * samples), dtype=np.uint8)
+    cv2.fillPoly(mask, [np.round(outline * samples).astype(np.int32)], 1)
+
     occupied = {}
     for col in range(1, n_cols + 1):
         for row in range(1, n_rows + 1):
-            coverage = cell_coverage(transform, contour, col, row, samples)
+            cell = mask[(row - 1) * samples:row * samples, (col - 1) * samples:col * samples]
+            coverage = float(cell.mean())
             if coverage >= threshold:
                 occupied[(col, row)] = coverage
     return occupied
@@ -656,10 +487,10 @@ def draw_heatmap(image, transform, cells_by_id):
         color = ARTIFACT_COLORS[artifact_id % len(ARTIFACT_COLORS)]
         for (col, row), coverage in occupied.items():
             # The 4 corners of the cell in image pixels.
-            p1 = apply_affine(transform, col - 1, row - 1)
-            p2 = apply_affine(transform, col, row - 1)
-            p3 = apply_affine(transform, col, row)
-            p4 = apply_affine(transform, col - 1, row)
+            p1 = grid_to_pixel(transform, col - 1, row - 1)
+            p2 = grid_to_pixel(transform, col, row - 1)
+            p3 = grid_to_pixel(transform, col, row)
+            p4 = grid_to_pixel(transform, col - 1, row)
             poly = np.array([p1, p2, p3, p4], dtype=np.int32)
             fill_cell(image, poly, color, MAX_ALPHA * coverage)
 
@@ -671,10 +502,10 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
     grid view and the inference view) plus a realtime panel with each artifact's
     occupied cells and grasp pose, and saves aruco_result.png every few seconds.
     It also colors the grid cells occupied by each artifact (using the outlines
-    sent by the inference node). It does not use depth yet.
+    sent by the inference node).
 
     Args:
-        frame_queue: queue with the color images from the camera.
+        frame_queue: queue with (color image, reduced depth image) from the camera.
         parameters_queue: camera intrinsics (not used yet, needed later for 3D).
         objects_queue: [{"id": artifact_id, "contour": outline, "pose": ...}, ...]
             from the inference node, full-frame coords, tagged with the artifact's
@@ -706,14 +537,14 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
     n_cols = DEFAULT_GRID_CONFIG.n_cols
     n_rows = DEFAULT_GRID_CONFIG.n_rows
 
-    grid = None          # last good grid corners (kept so the overlay stays stable)
-    skipped = 0          # how many frames in a row we ignored because of a big jump
+    grid = GridFilter()  # last good grid (kept so the overlay stays stable)
+    mat_plane = None     # last good plane of the mat, from the depth
     frames_without_markers = 0  # consecutive frames with no marker detected at all
     grid_lost = False           # True after the mat was judged removed (no markers for a while)
     last_snapshot = 0.0
     objects = None            # latest [{"id":.., "contour":..}] from inference (full-frame)
     objects_dirty = False     # True when a new outlines payload arrived
-    force_recompute = False   # True when the grid itself really moved: recompute every id's cells
+    settle_until = 0.0        # until this time every id's cells are recomputed (the mat moved)
     cells_by_id = {}          # cached: {artifact_id: {(col, row): coverage}}
     last_sent_corners = None  # grid corners (image px) of the last crop sent to inference
 
@@ -725,8 +556,7 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
         # Process one frame. Any unexpected error here is caught below so a
         # single bad frame can never kill the process (and freeze the stream).
         try:
-            # Get the color image (no depth for now).
-            frame = frame_queue.get()
+            frame, depth = frame_queue.get()
 
             # Pick up the latest fragment outlines from the inference node (if any).
             if objects_queue is not None and not objects_queue.empty():
@@ -754,43 +584,13 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
                 if verbose:
                     print("[ARUCO] Detected markers:", ids.flatten().tolist())
 
-                # Group the markers into grid corners (works also if there are more
-                # than 3 markers, for example a small board in each corner).
-                found = find_grid_corners(corners)
-                if verbose:
-                    print("[ARUCO] Corners found:", list(found.keys()))
-
-                # We use the grid only when we found exactly 3 corners (one is empty).
-                if len(found) == 3:
-                    if grid is None or set(found.keys()) != set(grid.keys()):
-                        # First grid, or the set of detected corners changed (for
-                        # example a marker was occluded and another reappeared):
-                        # take the new grid as-is instead of comparing it. Comparing
-                        # two grids with different corners would fail, so we just
-                        # adopt the new one and start smoothing again from here.
-                        # This is a real change, so every artifact's cells must be
-                        # recomputed against the new grid.
-                        grid = found
-                        skipped = 0
-                        force_recompute = True
-                    elif grid_movement(grid, found) < JUMP_LIMIT:
-                        # Normal small update: just smooth toward it. This on its
-                        # own is NOT a real move, so already placed artifacts keep
-                        # their cached cells (this is what keeps them from drifting
-                        # every time the grid is re-detected).
-                        grid = smooth_corners(grid, found)
-                        skipped = 0
-                    elif skipped >= MAX_SKIPPED:
-                        # Big jump accepted after too many ignored frames: the grid
-                        # really moved, so adopt the new position at once. Smoothing
-                        # toward a far away position would crawl there a few percent
-                        # per accepted frame and take many seconds to catch up.
-                        grid = found
-                        skipped = 0
-                        force_recompute = True
-                    else:
-                        # Big jump: probably a glitch, ignore this frame.
-                        skipped += 1
+                # When the mat really moved, the cells of every artifact must be
+                # computed again. Small changes never touch them: this is what
+                # keeps a placed artifact from changing cells by itself.
+                measured, mat_plane = find_grid_corners(
+                    corners, ids.flatten().tolist(), depth, frame.shape[1], mat_plane)
+                if measured is not None and grid.update(measured):
+                    settle_until = time.time() + SETTLE_S
             else:
                 if verbose:
                     print("[ARUCO] No markers detected")
@@ -801,8 +601,7 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
                 frames_without_markers += 1
                 if frames_without_markers >= GRID_LOST_FRAMES and not grid_lost:
                     grid_lost = True
-                    grid = None
-                    skipped = 0
+                    grid.reset()
                     # Force an unconditional crop send when the grid comes back,
                     # so the inference node also learns the grid returned.
                     last_sent_corners = None
@@ -832,7 +631,7 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
                         crop_queue.put({"grid_lost": True})
 
             # Draw the last known grid (stays on screen even if a marker is missed).
-            transform = grid_to_image_transform(grid, n_cols, n_rows)
+            transform = grid.transform()
             if transform is not None:
                 draw_grid(image, transform, n_cols, n_rows)
                 draw_labels(image, transform, n_cols, n_rows)
@@ -842,9 +641,8 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
                 # a stale crop the inference did not consume yet is replaced,
                 # never left in the queue to be applied late.
                 if crop_queue is not None:
-                    corners_px = grid_corners_px(transform, n_cols, n_rows)
-                    if grid_corners_moved(last_sent_corners, corners_px):
-                        message = build_crop_message(transform, n_cols, n_rows)
+                    if last_sent_corners is None or largest_distance(last_sent_corners, grid.corners) > CROP_CHANGE_PX:
+                        message = build_crop_message(grid.corners, n_cols, n_rows)
                         if message is not None:
                             if crop_queue.full():
                                 try:
@@ -852,17 +650,16 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
                                 except Exception:
                                     pass
                             crop_queue.put(message)
-                            last_sent_corners = corners_px
+                            last_sent_corners = grid.corners
+                            # Also a slow move must update the cells.
+                            settle_until = time.time() + SETTLE_S
                             if verbose:
                                 print("[ARUCO] New crop sent: %dx%d px" % (message["width"], message["height"]))
 
-                # Update which cells each artifact occupies only when needed
-                # (BiRefNet is slow, so new outlines arrive rarely). An artifact
-                # that is still there and whose grid did not really move keeps its
-                # previously computed cells untouched - this is what keeps a placed
-                # artifact from drifting or changing color every time the grid is
-                # re-detected.
-                if objects is not None and (objects_dirty or force_recompute):
+                # Update which cells each artifact occupies, when new outlines
+                # arrive. An artifact already there keeps its cells untouched,
+                # unless the mat moved.
+                if objects is not None and objects_dirty:
                     current_ids = set(item["id"] for item in objects)
 
                     # Drop cells for artifacts no longer being tracked (removed).
@@ -870,10 +667,9 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
                         if stale_id not in current_ids:
                             del cells_by_id[stale_id]
 
+                    mat_moved = time.time() < settle_until
                     for item in objects:
-                        # Skip artifacts already cached, unless the grid itself
-                        # moved and everything must be recomputed against it.
-                        if item["id"] in cells_by_id and not force_recompute:
+                        if item["id"] in cells_by_id and not mat_moved:
                             continue
                         cells_by_id[item["id"]] = fragment_cells(
                             transform, item["contour"], n_cols, n_rows,
@@ -882,7 +678,6 @@ def start_aruco(*, frame_queue, parameters_queue, objects_queue=None, crop_queue
                         )
 
                     objects_dirty = False
-                    force_recompute = False
 
                 # Color the occupied cells every frame, following the current grid.
                 draw_heatmap(image, transform, cells_by_id)

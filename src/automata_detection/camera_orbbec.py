@@ -271,7 +271,8 @@ def read_camera(*, frame_queue, parameters_queue, width, height, verbose=False, 
         if not frame_queue.full():
             frame_queue.put((image, depth))
 
-        # Also feed the ArUco node with the color frame only (no depth for now).
+        # Also feed the ArUco node. It only needs the tilt of the mat from the depth,
+        # so one depth pixel every 8 is enough and much lighter to send.
         if aruco_frame_queue is not None and not aruco_frame_queue.full():
-            aruco_frame_queue.put(image)
+            aruco_frame_queue.put((image, depth[::8, ::8]))
 

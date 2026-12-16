@@ -33,9 +33,8 @@ MIN_VALID_FRACTION = 0.3
 
 def apply_matrix(matrix, x, y):
     """Map one crop pixel to full-frame pixels through the crop->frame matrix."""
-    px = matrix[0][0] * x + matrix[0][1] * y + matrix[0][2]
-    py = matrix[1][0] * x + matrix[1][1] * y + matrix[1][2]
-    return int(px), int(py)
+    px, py, w = matrix @ np.array([x, y, 1.0])
+    return int(px / w), int(py / w)
 
 
 def crop_region_of_depth(depth: np.ndarray, crop_matrix, crop_width: int, crop_height: int, coeff_height: float, coeff_width: float) -> np.ndarray:
@@ -160,7 +159,7 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = load_model(device=device)
 
-    # The crop is described by an affine matrix that maps crop pixels to
+    # The crop is described by a 3x3 matrix that maps crop pixels to
     # full-frame pixels. At startup it is the static crop from the config (a
     # plain translation); as soon as the ArUco node finds the grid it sends a
     # rectified crop (the straightened grid + margin) and the crop follows the
@@ -168,6 +167,7 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
     crop_matrix = np.array([
         [1.0, 0.0, float(DEFAULT_CAMERA_CONFIG.crop_starting_col)],
         [0.0, 1.0, float(DEFAULT_CAMERA_CONFIG.crop_starting_row)],
+        [0.0, 0.0, 1.0],
     ])
     crop_width = DEFAULT_CAMERA_CONFIG.crop_width
     crop_height = DEFAULT_CAMERA_CONFIG.crop_height
@@ -278,7 +278,7 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
         # Rectified crop: warp the frame so the grid fills the crop, straight,
         # whatever its rotation in the camera image. BiRefNet only ever sees the
         # mat (plus the small margin), like it did with a well-tuned static crop.
-        warped = cv2.warpAffine(frame, crop_matrix, (crop_width, crop_height), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        warped = cv2.warpPerspective(frame, crop_matrix, (crop_width, crop_height), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
         base_image = Image.fromarray(warped)
 
         if verbose:
@@ -335,7 +335,7 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
                     continue
 
             # Full-frame outline of this blob, mapped through the crop matrix.
-            contour_full = cv2.transform(contour.astype(np.float32), crop_matrix).astype(np.int32)
+            contour_full = cv2.perspectiveTransform(contour.astype(np.float32), crop_matrix).astype(np.int32)
 
             if table_depth is not None:
                 height = blob_height_over_table(contour_full, filtered_depth, coeff_height, coeff_width, table_depth)

@@ -64,7 +64,8 @@ src/automata_detection/
 ├── inference.py                Contour extraction and result generation.
 ├── pose.py                     Grasp-segment geometry and pixel→3D conversion.
 ├── tracker.py                  Stable identity of the artifacts across cycles.
-├── aruco.py                    Grid detection, occupied cells, web page, daily records.
+├── aruco.py                    Occupied cells, web page, daily records.
+├── grid.py                     Position of the mat grid, from the markers and the depth.
 ├── orchestrator_messages.py    Messages exchanged with the orchestrator.
 └── mqtt.py                     MQTT client.
 BiRefNet/                       Git submodule with the segmentation model.
@@ -233,7 +234,7 @@ Some parameters are not exposed on the command line and live in
 Only the area inside this crop is processed, which keeps inference fast and
 limits detection to the working surface. These values are only the **starting
 crop**: as soon as the ArUco node detects the grid, it sends a **rectified crop**
-(the grid straightened via an affine warp, plus a margin) to the inference node
+(the grid straightened via a perspective warp, plus a margin) to the inference node
 and the crop follows the grid automatically from then on — re-aligning whenever
 the grid or the camera really moves, and staying correct even when the mat is
 rotated on the table.
@@ -269,9 +270,15 @@ Tunables that still live in the code:
 - **Depth range** for Orbbec in `camera_orbbec.py`: `MIN_DEPTH = 20 mm`,
   `MAX_DEPTH = 10000 mm`.
 - **BiRefNet input size**: `1024×1024` in `model.py`.
-- **Crop margin around the grid** and ArUco stream/smoothing settings at the top
-  of `aruco.py`, including `GRID_LOST_FRAMES` (consecutive frames with no ArUco
+- **Crop margin around the grid** and ArUco stream settings at the top of
+  `aruco.py`, including `GRID_LOST_FRAMES` (consecutive frames with no ArUco
   marker at all before the mat counts as removed and the artifact ids are reset).
+- **Grid position** at the top of `grid.py`: distance of the marker boards from the
+  grid (`MARGIN_X_MM`, `MARGIN_Y_MM`), place of each marker id in its board
+  (`MARKER_PLACES`), and how much the grid must move before it is updated
+  (`STILL_PX`, `MOVE_PX`, `MOVE_FRAMES`). The 3 boards must be visible to find the
+  grid. The mat can be rotated in any way: A1 is always the one printed on the mat.
+  The tilt of the camera is measured from the depth, so no calibration is needed.
 
 ---
 
