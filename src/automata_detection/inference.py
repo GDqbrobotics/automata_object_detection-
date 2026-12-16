@@ -14,7 +14,8 @@ from .model import extract_object, load_model
 from .mqtt import MQTTClient
 from .pose import find_min_segment, pixel2pose
 from .tracking import ObjectTracker
-
+import time
+import random
 
 CAPTURES_DIR = "captures"
 
@@ -165,7 +166,7 @@ class CaptureSession:
                 continue
             
             # Save as JPG
-            filename = f"object_{obj_id:03d}.jpg"
+            filename = f"{obj_id}.jpg"
             filepath = os.path.join(CAPTURES_DIR, filename)
             
             cv2.imwrite(filepath, cropped)
@@ -222,7 +223,15 @@ def run_detection(frame: np.ndarray, cropper: ImageCropper, model, tracker: Opti
         contours_data.append((contour, segment_p1, segment_p2, cx, cy))
     
     if tracker is None:
-        object_ids = list(range(len(contours_data)))
+        # Generate timestamp-based object IDs like the simulation
+        object_ids = []
+        for _ in range(len(contours_data)):
+            timestamp = int(time.time() * 1000000) % 1_000_000  # microseconds % 1M
+            random_suffix = random.randint(1000, 9999)
+            object_ids.append(f"{timestamp}{random_suffix:04d}")
+
+        # Update tracker with new IDs
+        object_tracker.update_ids(object_ids, [(data[3], data[4]) for data in contours_data])
     else:
         object_ids = tracker.update([(data[3], data[4]) for data in contours_data])
 
@@ -408,7 +417,7 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
                 if detected_object_ids:
                     # Publish objects_detected message
                     detected_object_ids.sort()
-                    mqtt_client.publish_objects_detected(detected_object_ids)
+                    # mqtt_client.publish_objects_detected(detected_object_ids)
                     print(f"[INFERENCE] Detected {len(detected_object_ids)} objects: {detected_object_ids}")
                     
                     # Start CAPTURING for all detected objects
@@ -474,7 +483,15 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
                 # Store data needed for cropping: contour, segment points, centroid
                 contours_data.append((contour, segment_p1, segment_p2, cx, cy))
 
-            object_ids = object_tracker.update([(data[3], data[4]) for data in contours_data])
+            # Generate timestamp-based object IDs like the simulation
+            object_ids = []
+            for _ in range(len(contours_data)):
+                timestamp = int(time.time() * 1000000) % 1_000_000  # microseconds % 1M
+                random_suffix = random.randint(1000, 9999)
+                object_ids.append(f"{timestamp}{random_suffix:04d}")
+
+            # Update tracker with new IDs
+            object_tracker.update_ids(object_ids, [(data[3], data[4]) for data in contours_data])
             
             # Convert pixel coordinates to 3D poses
             filtered_depth = cv2.medianBlur(depth, 5)
@@ -494,6 +511,7 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
                 capture_complete = session.add_frame_results(message, cv_image, contours_data, object_ids)
                 
                 if capture_complete:
+                    mqtt_client.publish_objects_detected(object_ids)
                     # Compute averaged results and publish
                     averaged_results = session.get_averaged_results()
                     mqtt_client.publish_results(averaged_results)

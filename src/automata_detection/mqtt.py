@@ -150,9 +150,10 @@ class MQTTClient:
             y2 = obj.get("y_2", 0) / 1000.0
             z2 = obj.get("z_2", 0) / 1000.0
             
+            # obj_id is already a timestamp-based string like "1234561234"
             message = {
                 "type": "object_points",
-                "object_id": f"object_{obj_id:03d}",
+                "object_id": str(obj_id),
                 "points": [[x1, y1, z1], [x2, y2, z2]]
             }
             self.client.publish(self.results_topic, json.dumps(message), qos=1)
@@ -163,7 +164,7 @@ class MQTTClient:
         """Publish objects_detected message with list of detected objects."""
         message = {
             "type": "objects_detected",
-            "objects": [f"object_{obj_id:03d}" for obj_id in object_ids],
+            "objects": [str(obj_id) for obj_id in object_ids],
             "count": len(object_ids)
         }
         self.client.publish(self.results_topic, json.dumps(message), qos=1)
