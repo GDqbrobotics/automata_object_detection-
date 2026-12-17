@@ -163,6 +163,18 @@ def test_grasp_view_follows_the_mat():
     print("OK: the outlines stay on the fragments when the mat moves")
 
 
+def test_crop_margin_at_any_distance():
+    # Grid of 10 x 6 cells, with the cell size in pixels seen at about 50, 70 and 90 cm.
+    for cell_px in (69, 49, 38):
+        corners = np.array(CORNERS, dtype=np.float32) * cell_px + 100
+        crop = build_crop_message(corners, 10, 6)
+        margin_mm = crop["margin"] * 50.0 / cell_px
+        assert abs(margin_mm - 25) < 1
+        assert crop["width"] == 10 * cell_px + 2 * crop["margin"]
+
+    print("OK: the margin of the crop is the same in mm at any distance")
+
+
 if __name__ == "__main__":
     try:
         test_tilted_camera_any_mat_rotation()
@@ -171,6 +183,7 @@ if __name__ == "__main__":
         test_filter_is_still_but_follows_real_moves()
         test_cells_and_crop()
         test_grasp_view_follows_the_mat()
+        test_crop_margin_at_any_distance()
         print("\nSUCCESS: all grid tests passed!")
     except Exception as e:
         print(f"FAILED: {e}")

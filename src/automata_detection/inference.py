@@ -327,9 +327,11 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
         if grid_height_px <= 0:
             grid_height_px = crop_height
         cell_px = grid_height_px / DEFAULT_GRID_CONFIG.n_rows
+        # Shortest outline accepted, as contour.size: 2 numbers for each point.
+        min_contour_size = 2 * DEFAULT_DETECTION_CONFIG.min_outline_mm * cell_px / DEFAULT_GRID_CONFIG.cell_size_mm
 
         for contour in contours:
-            if contour.size < DEFAULT_DETECTION_CONFIG.min_contour_size or contour.size > DEFAULT_DETECTION_CONFIG.max_contour_size:
+            if contour.size < min_contour_size or contour.size > DEFAULT_DETECTION_CONFIG.max_contour_size:
                 continue
 
             # A blob covering a big part of the crop is the bare table seen when

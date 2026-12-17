@@ -245,8 +245,9 @@ Other tunables in `config.py` (not CLI flags):
 
 - **Detection filters** (`DetectionConfig`): `alpha_threshold` (default `250`,
   mask pixels at or above it count as object — phantom masks are usually
-  weaker), `min_contour_size` / `max_contour_size` (default `100` / `4000`,
-  contours outside this range are rejected as noise or oversized blobs),
+  weaker), `min_outline_mm` (default `36`, blobs with a shorter outline are
+  rejected as noise, at any camera distance), `max_contour_size` (default `4000`,
+  bigger contours are rejected as oversized blobs),
   `mat_color_distance` (default `15.0`): BiRefNet can lose small dark fragments,
   so everything inside the grid with a color different from the mat is added too.
   Raise it if the mat itself is detected, lower it if a fragment with a color
@@ -278,7 +279,8 @@ Tunables that still live in the code:
 - **BiRefNet input size**: `1024×672` (width × height) in `model.py`, same proportions
   as the crop of the mat. Below about `960×608` a small dark
   fragment (10 × 15 mm) was not found any more in every frame.
-- **Crop margin around the grid** and ArUco stream settings (`JPEG_QUALITY`)
+- **Crop margin around the grid** (`CROP_MARGIN_MM`, 25 mm: it must stay on the mat, or
+  BiRefNet takes the whole mat as one object) and ArUco stream settings (`JPEG_QUALITY`)
   at the top of `aruco.py`, including `GRID_LOST_FRAMES` (consecutive frames with no ArUco
   marker at all before the mat counts as removed and the artifact ids are reset).
 - **Grid position** at the top of `grid.py`: distance of the marker boards from the

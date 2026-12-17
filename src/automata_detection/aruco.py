@@ -19,9 +19,11 @@ LABEL_COLOR = (0, 0, 255)
 # Strongest transparency used to color a fully covered cell (0..1). A cell that is
 # only partly covered is drawn lighter, in proportion to its coverage (heatmap).
 MAX_ALPHA = 0.6
-# Extra pixels added around the grid in the rectified crop sent to the inference
-# node, so fragments touching the grid border are not cut.
-CROP_MARGIN_PX = 40
+# Margin around the grid in the rectified crop sent to the inference node, so
+# fragments touching the grid border are not cut. In mm and not in pixels: it must
+# stay on the mat at any camera distance. If the table gets in the crop, BiRefNet
+# takes the whole mat as one object and no fragment is found.
+CROP_MARGIN_MM = 25
 # Send a new crop only when a grid corner moved more than this (pixels), so the
 # crop does not wobble at every smoothing tick and make the segmentation flicker.
 CROP_CHANGE_PX = 6
@@ -404,7 +406,7 @@ def draw_labels(image, transform, n_cols, n_rows):
 def build_crop_message(corners, n_cols, n_rows):
     """Build the rectified-crop message for the inference node.
 
-    The crop is a straightened image of the grid only (plus CROP_MARGIN_PX on
+    The crop is a straightened image of the grid only (plus CROP_MARGIN_MM on
     every side), whatever the rotation and the tilt of the mat. This way the
     inference node never sees the table around the mat, which BiRefNet could
     segment instead of the fragments.
@@ -421,7 +423,7 @@ def build_crop_message(corners, n_cols, n_rows):
     if cell_px < 10:
         return None
 
-    margin = CROP_MARGIN_PX
+    margin = int(round(CROP_MARGIN_MM * cell_px / DEFAULT_GRID_CONFIG.cell_size_mm))
     right = margin + int(round(n_cols * cell_px))
     bottom = margin + int(round(n_rows * cell_px))
     crop_corners = np.array([[margin, margin], [right, margin], [right, bottom], [margin, bottom]], dtype=np.float32)
