@@ -9,6 +9,7 @@ from .camera import convert_depth_to_phys_coord_using_realsense
 
 
 DEPTH_RADIUS_PX = 10  # about 7 mm
+GRASP_WIDENING = 0.10  # the grasp is 10% wider than the fragment, half on each side
 
 
 def find_min_segment(cx: int, cy: int, contour: np.ndarray) -> Tuple[Tuple[int, int], Tuple[int, int]]:
@@ -85,7 +86,8 @@ def segment_to_pose(
         depth_intrinsics: Intrinsics for the depth camera (required for Orbbec)
         extrinsic: Extrinsic parameters for the camera (required for Orbbec)
     Returns:
-        A dict with x_1, y_1, z_1, x_2, y_2, z_2, or None if there is no depth reading
+        A dict with x_1, y_1, z_1, x_2, y_2, z_2 (the segment widened by GRASP_WIDENING),
+        or None if there is no depth reading
         around one of the endpoints and the pose cannot be estimated yet.
     """
     # Select appropriate coordinate conversion function
@@ -112,4 +114,12 @@ def segment_to_pose(
     z1, x1, y1 = coord_converter(x1, y1, z1, depth_intrinsics, extrinsic)
     z2, x2, y2 = coord_converter(x2, y2, z2, depth_intrinsics, extrinsic)
 
-    return {"x_1": x1, "y_1": y1, "z_1": z1, "x_2": x2, "y_2": y2, "z_2": z2}
+    # Widen here and not in pixels: the depth is read on the fragment and not beside
+    # it, and on a small fragment 10% is less than one or two pixels.
+    extra_x = (x2 - x1) * GRASP_WIDENING / 2
+    extra_y = (y2 - y1) * GRASP_WIDENING / 2
+    extra_z = (z2 - z1) * GRASP_WIDENING / 2
+    return {
+        "x_1": x1 - extra_x, "y_1": y1 - extra_y, "z_1": z1 - extra_z,
+        "x_2": x2 + extra_x, "y_2": y2 + extra_y, "z_2": z2 + extra_z,
+    }

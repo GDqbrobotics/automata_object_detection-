@@ -63,6 +63,7 @@ src/automata_detection/
 ├── model.py                    BiRefNet loading and segmentation.
 ├── inference.py                Contour extraction and result generation.
 ├── pose.py                     Grasp-segment geometry and pixel→3D conversion.
+├── photos.py                   Photos of the captured fragments.
 ├── tracker.py                  Stable identity of the artifacts across cycles.
 ├── aruco.py                    Occupied cells, web page, daily records.
 ├── grid.py                     Position of the mat grid, from the markers and the depth.
@@ -407,6 +408,8 @@ goes back to `ready` after the last one.
 ```
 
 - `points` are the two ends of the grasp segment, in **meters**, in the camera frame.
+  The grasp is 10% wider than the fragment, half on each side (`GRASP_WIDENING` in
+  `pose.py`); the segment drawn on the images is the one without the extra width.
 - `object_id` is a new random number for every artifact, also after a new mat. It stays the
   same as long as the artifact is tracked. It is **not** the small id shown on
   the web page, which restarts from 1 with every mat.
@@ -507,6 +510,9 @@ file also reserves one NVIDIA GPU for the container.
   Shows the detected contours, centroids, and the grasp segment with its
   endpoints, each artifact drawn in its stable color with its id.
 - **`aruco_result.png`** — the grid view snapshot, written every few seconds.
+- **`captures/<object_id>.jpg`** — photo of each captured artifact with 10 px around
+  it, written just before the results are sent. With an `object_id` in the event
+  only that artifact is saved. A new capture deletes the photos of the previous one.
 - **MQTT messages** — state and capture results, see [Orchestrator interface](#orchestrator-interface).
 
 ---

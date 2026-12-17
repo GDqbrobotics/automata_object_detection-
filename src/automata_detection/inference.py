@@ -18,6 +18,7 @@ from .config import (
 from .mat_color import add_missed_fragments
 from .model import extract_object, load_model
 from .orchestrator_messages import CAPTURING, DETECTING, INITIALIZING, READY, Capture, parse_capture_event, status_message
+from .photos import clear_photos, save_photo
 from .pose import find_min_segment, segment_to_pose
 from .tracker import ArtifactTracker
 
@@ -230,6 +231,7 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
             else:
                 print("[INFERENCE] Capture requested:", detail if detail else "all artifacts")
                 capture = Capture(detail, capture_frames)
+                clear_photos()
                 state = DETECTING if detail is None else CAPTURING
                 send_queue.put(("status", status_message(state)))
 
@@ -491,6 +493,16 @@ def start_inference(*, frame_queue: Queue, parameters_queue: Queue, send_queue: 
 
             if capture.is_complete() or capture.is_expired():
                 if capture.is_complete():
+                    # Photos first, so they are ready when the orchestrator gets the results.
+                    # The files need BGR: the RealSense frames are RGB, the Orbbec ones already BGR.
+                    photo_frame = frame
+                    if camera_type == "realsense":
+                        photo_frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                    for track in tracker.tracks.values():
+                        requested = capture.object_id is None or capture.object_id == track.object_id
+                        if requested and track.object_id in capture.poses:
+                            save_photo(photo_frame, track.contour, track.object_id)
+
                     messages = capture.result_messages()
                     for message in messages:
                         send_queue.put(("response", message))
